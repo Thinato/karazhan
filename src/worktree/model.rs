@@ -118,6 +118,10 @@ pub struct Worktree {
     /// ran last in the directory).  `None` until the first run reports one.
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Name of the `[[automations]]` entry that started this worktree; `None`
+    /// for worktrees started by hand, which automation cleanup never touches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation: Option<String>,
 }
 
 impl Worktree {
@@ -140,6 +144,7 @@ impl Worktree {
             created_at: now,
             updated_at: now,
             session_id: None,
+            automation: None,
         }
     }
 }

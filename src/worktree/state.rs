@@ -294,6 +294,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             session_id: None,
+            automation: None,
         }
     }
 
@@ -528,6 +529,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             session_id: None,
+            automation: None,
         });
         assert_eq!(state.worktrees.len(), 1);
         assert_eq!(state.worktrees[0].branch, "branch-2");
@@ -577,6 +579,7 @@ mod tests {
             created_at: past,
             updated_at: past,
             session_id: None,
+            automation: None,
         };
         state.upsert_worktree(wt);
 
@@ -612,6 +615,7 @@ mod tests {
             created_at: past,
             updated_at: past,
             session_id: None,
+            automation: None,
         });
 
         let before = Utc::now();
@@ -646,6 +650,7 @@ mod tests {
             created_at: past,
             updated_at: past,
             session_id: None,
+            automation: None,
         });
 
         let before = Utc::now();
@@ -680,6 +685,7 @@ mod tests {
             created_at: past,
             updated_at: past,
             session_id: None,
+            automation: None,
         });
 
         let before = Utc::now();
@@ -720,6 +726,7 @@ mod tests {
             created_at: past,
             updated_at: past,
             session_id: None,
+            automation: None,
         });
 
         state.set_unresolved_no_touch(&path, Some(4));
@@ -758,6 +765,7 @@ mod tests {
             created_at: past,
             updated_at: past,
             session_id: None,
+            automation: None,
         });
 
         let before = Utc::now();

@@ -451,6 +451,7 @@ at = ["09:00", "13:00"]
 when = "true"
 when_timeout_seconds = 5
 catch_up_minutes = 30
+keep_days = 7
 enabled = false
 "#;
         let cfg: Config = toml::from_str(toml).expect("parse");
@@ -462,6 +463,7 @@ enabled = false
         assert_eq!(a.when.as_deref(), Some("true"));
         assert_eq!(a.when_timeout_seconds, Some(5));
         assert_eq!(a.catch_up_minutes, Some(30));
+        assert_eq!(a.keep_days, Some(7));
         assert_eq!(a.enabled, Some(false));
         assert!(Config::default().automations.is_empty());
     }

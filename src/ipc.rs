@@ -1230,6 +1230,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             session_id: None,
+            automation: None,
         };
         let view = WorktreeView::from_worktree(&wt, "karazhan".into(), Some("summary here".into()));
         assert_eq!(view.path, wt.path);
