@@ -45,7 +45,10 @@ pub fn spawn(shared: Arc<Shared>, mut shutdown_rx: tokio::sync::watch::Receiver<
         loop {
             tokio::select! {
                 _ = ticker.tick() => tick(&shared, Local::now()).await,
-                _ = sweeper.tick() => cleanup::sweep(&shared, chrono::Utc::now()).await,
+                _ = sweeper.tick() => {
+                    daemon::ensure_github_watcher();
+                    cleanup::sweep(&shared, chrono::Utc::now()).await;
+                }
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         tracing::info!("automations: shutdown signal received, exiting");

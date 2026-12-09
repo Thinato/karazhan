@@ -825,6 +825,7 @@ async fn serve() -> Result<()> {
         watcher_shutdown_rx,
     );
     scheduler::spawn(Arc::clone(&shared), watcher_shutdown_tx.subscribe());
+    ensure_github_watcher();
 
     // Shutdown signalling: a ClientMsg::Shutdown handler sets this; the select
     // loop observes it, aborts the watcher, flushes, and exits the process.
@@ -901,10 +902,18 @@ async fn serve() -> Result<()> {
     }
 }
 
+/// Start the standalone `--watcher` if none runs, so PR statuses are polled
+/// even when no TUI has been opened (the daemon running as a service).
+pub(crate) fn ensure_github_watcher() {
+    if let Err(e) = crate::watcher_proc::ensure_watcher_running() {
+        tracing::warn!("daemon: could not start the GitHub watcher: {e:#}");
+    }
+}
+
 /// Take the single-instance lock: an exclusive, non-blocking `flock` on
 /// `path`.  `Ok(None)` means another process holds it.  The lock lasts as
 /// long as the returned value, and the kernel releases it if the process dies.
-fn try_lock_instance(path: &Path) -> Result<Option<Flock<std::fs::File>>> {
+pub(crate) fn try_lock_instance(path: &Path) -> Result<Option<Flock<std::fs::File>>> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
