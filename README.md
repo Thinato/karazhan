@@ -192,6 +192,13 @@ needs_review = "magenta"
 ci_failing   = "red"
 pr_merged    = "green"
 error        = "red"
+
+# Scheduled automations (global config only) — see "Scheduled automations".
+# [[automations]]
+# name    = "scout"
+# project = "my-repo"
+# prompt  = "scout"
+# at      = ["09:00"]
 ```
 
 ### Prompt file format
@@ -269,6 +276,99 @@ changes the worktree's status. These variables are exported:
 
 A hook with no condition at all, or with a misspelled status name, is skipped
 with a warning in the log — the rest of your config keeps working.
+
+### Scheduled automations
+
+The daemon can start a worktree from a library prompt at set local times —
+the same thing as picking the prompt in the TUI and pressing "new worktree".
+Automations live in the **global** config only:
+
+```toml
+[[automations]]
+name    = "scout"                        # required, unique; keys the saved state
+project = "my-repo"                      # required, a registered project name
+prompt  = "scout"                        # required, slug in <project>/.karazhan/prompts/
+days    = ["mon", "tue", "wed", "thu", "fri"]  # optional, default every day
+at      = ["09:00", "13:00"]             # required, local time HH:MM, at least one
+when    = "nc -z db.internal 5432"       # optional, `sh -c` in the project root; exit 0 = go
+when_timeout_seconds = 10                # optional, default 10
+catch_up_minutes     = 120               # optional, default 120
+enabled              = true              # optional, default true
+```
+
+Every 30 seconds the daemon takes, for each automation, the latest scheduled
+time at or before now (a time that doesn't exist because of a DST change is
+skipped; one that happens twice runs at the first). It fires when that time
+has not fired yet **and** is at most `catch_up_minutes` old, so a laptop that
+wakes at 09:40 still runs the 09:00 job, but not yesterday's.
+
+- `when` failing (non-zero exit or timeout) means "condition not met": nothing
+  is recorded, and it is tried again on the next tick while the catch-up
+  window lasts.
+- Once the condition holds, the time is recorded **before** the worktree
+  starts, so a restart never runs the same time twice.
+- An unknown project or a missing prompt is logged, shown as an error in the
+  UI, and recorded as fired, so it doesn't repeat every 30 seconds.
+- An entry with an unknown day, a bad time, no `at`, or a name already used
+  is skipped with a warning in the log.
+
+The last fired time and outcome of each automation are kept in
+`$XDG_STATE_HOME/karazhan/automations.toml` (default
+`~/.local/state/karazhan/automations.toml`).
+
+#### Keep the daemon running
+
+Automations only fire while the daemon runs. The TUI starts it on demand;
+`karazhan --supervisor` runs it in the foreground, which is what a service
+manager wants. Set `PATH` so the daemon finds `claude`, `gh` and `git` —
+without `claude` it falls back to the mock agent. If a daemon the TUI started
+is already running, the service's copy exits and is restarted until it can
+take over.
+
+macOS (launchd), `~/Library/LaunchAgents/dev.karazhan.supervisor.plist`, then
+`launchctl load ~/Library/LaunchAgents/dev.karazhan.supervisor.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.karazhan.supervisor</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/path/to/karazhan</string>
+    <string>--supervisor</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/path/to/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>
+```
+
+Linux (systemd user unit), `~/.config/systemd/user/karazhan.service`, then
+`systemctl --user enable --now karazhan`:
+
+```ini
+[Unit]
+Description=karazhan supervisor daemon
+
+[Service]
+ExecStart=/path/to/karazhan --supervisor
+Environment=PATH=/path/to/bin:/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+```
 
 ### State & logs
 

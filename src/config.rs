@@ -12,6 +12,7 @@ use tracing::warn;
 
 use crate::hooks::HookRule;
 use crate::project_config::WorktreeSettings;
+use crate::scheduler::config::AutomationRule;
 use crate::worktree::WorktreeStatus;
 
 // ---------------------------------------------------------------------------
@@ -145,6 +146,10 @@ pub struct Config {
     /// Grid terminal-pane prefix chord, tmux style (`"C-a"`, `"ctrl-b"`).
     /// Parsed by [`parse_prefix`]; an invalid value falls back to `C-a`.
     pub terminal_prefix: String,
+
+    /// Scheduled automations (`[[automations]]`), run by the daemon.  Global
+    /// only; validated by [`crate::scheduler::config::compile`].
+    pub automations: Vec<AutomationRule>,
 }
 
 impl Default for Config {
@@ -163,6 +168,7 @@ impl Default for Config {
             worktree: WorktreeSettings::default(),
             hooks: Vec::new(),
             terminal_prefix: "C-a".to_string(),
+            automations: Vec::new(),
         }
     }
 }
@@ -431,6 +437,33 @@ run = "notify-send failed"
         assert_eq!(cfg.hooks[0].pr_status.as_deref(), Some("checks_passing"));
         assert_eq!(cfg.hooks[0].timeout_seconds, Some(120));
         assert!(cfg.hooks[1].pr_status.is_none());
+    }
+
+    #[test]
+    fn parse_global_automations() {
+        let toml = r#"
+[[automations]]
+name = "scout"
+project = "core"
+prompt = "scout"
+days = ["mon", "fri"]
+at = ["09:00", "13:00"]
+when = "true"
+when_timeout_seconds = 5
+catch_up_minutes = 30
+enabled = false
+"#;
+        let cfg: Config = toml::from_str(toml).expect("parse");
+        assert_eq!(cfg.automations.len(), 1);
+        let a = &cfg.automations[0];
+        assert_eq!(a.name, "scout");
+        assert_eq!(a.days, ["mon", "fri"]);
+        assert_eq!(a.at, ["09:00", "13:00"]);
+        assert_eq!(a.when.as_deref(), Some("true"));
+        assert_eq!(a.when_timeout_seconds, Some(5));
+        assert_eq!(a.catch_up_minutes, Some(30));
+        assert_eq!(a.enabled, Some(false));
+        assert!(Config::default().automations.is_empty());
     }
 
     #[test]

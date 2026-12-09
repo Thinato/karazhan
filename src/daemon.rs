@@ -51,6 +51,7 @@ use crate::pr_status_store;
 use crate::project_config::{AgentConfig, ProjectConfig, WorktreeSettings};
 use crate::projects;
 use crate::pty::{self, PtyHost};
+use crate::scheduler;
 use crate::worktree::model::PrStatus;
 use crate::worktree::{state, WorktreeManager, WorktreeStatus};
 
@@ -339,7 +340,7 @@ impl Shared {
     /// and the connected clients' status line (via broadcast).  Calling this
     /// helper guarantees neither channel is missed — errors vanish from the client
     /// toast when it clears but remain in `~/.cache/karazhan/supervisor.log`.
-    fn error(&self, worktree_path: Option<PathBuf>, message: String) {
+    pub(crate) fn error(&self, worktree_path: Option<PathBuf>, message: String) {
         tracing::error!(?worktree_path, %message, "daemon error");
         self.broadcast(SupervisorMsg::Error {
             worktree_path,
@@ -792,6 +793,7 @@ async fn serve() -> Result<()> {
         std::time::Duration::from_secs(shared.config.poll_interval_secs),
         watcher_shutdown_rx,
     );
+    scheduler::spawn(Arc::clone(&shared), watcher_shutdown_tx.subscribe());
 
     // Shutdown signalling: a ClientMsg::Shutdown handler sets this; the select
     // loop observes it, aborts the watcher, flushes, and exits the process.
@@ -1762,7 +1764,7 @@ async fn set_pr_number(shared: &Arc<Shared>, path: &Path, pr: Option<u64>) {
 /// there, record the prompt slug + name, refresh the registry, and broadcast.
 /// When `prompt_body` is `Some`, additionally drive the agent on the new
 /// worktree (same path as `RunPrompt`).
-async fn new_worktree(
+pub(crate) async fn new_worktree(
     shared: &Arc<Shared>,
     project: String,
     prompt_slug: Option<String>,
@@ -2368,7 +2370,7 @@ fn resolve_setup(
 /// Failure from [`run_shell`]: carries a human-readable message (a stderr tail
 /// for a non-zero exit, or a timeout notice).
 #[derive(Debug)]
-struct SetupError {
+pub(crate) struct SetupError {
     message: String,
 }
 
@@ -2393,7 +2395,7 @@ impl std::fmt::Display for SetupError {
 /// - non-zero exit → `Err` carrying the captured stderr tail.
 /// - timeout       → child is killed; `Err("timed out after {secs}s")`.
 /// - success       → `Ok(())`.
-async fn run_shell(
+pub(crate) async fn run_shell(
     command: &str,
     cwd: &Path,
     timeout: std::time::Duration,
@@ -4668,5 +4670,109 @@ mod tests {
             }
             other => panic!("expected SupervisorMsg::Error, got {other:?}"),
         }
+    }
+
+    // -- Scheduled automations ------------------------------------------------
+
+    struct SchedulerFixture {
+        _dirs: Vec<tempfile::TempDir>,
+        shared: Arc<Shared>,
+        automations: Vec<scheduler::config::Automation>,
+        state_path: PathBuf,
+    }
+
+    /// One project "proj" with a `scout` prompt and worktrees in a tempdir, an
+    /// automation at 09:00 every day for `project`, and state in a tempdir.
+    async fn scheduler_fixture(project: &str, when: Option<&str>) -> SchedulerFixture {
+        let (repo, root) = make_temp_repo();
+        let prompts = root.join(".karazhan").join("prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::write(
+            prompts.join("scout.md"),
+            "+++\ntitle = \"Scout\"\n+++\nlook around\n",
+        )
+        .unwrap();
+        let worktrees = tempfile::tempdir().unwrap();
+        let mut runtime = make_runtime("proj", root);
+        runtime.project_config.worktrees_dir = Some(worktrees.path().to_path_buf());
+        let gh: Arc<dyn GhRunner> = Arc::new(MockGh::new(vec![]));
+        let shared = make_shared_with(vec![runtime], gh).await;
+        let automations = scheduler::config::compile(&[scheduler::config::AutomationRule {
+            name: "scout".to_string(),
+            project: project.to_string(),
+            prompt: "scout".to_string(),
+            at: vec!["09:00".to_string()],
+            when: when.map(str::to_string),
+            ..Default::default()
+        }]);
+        let state_dir = tempfile::tempdir().unwrap();
+        let state_path = state_dir.path().join("automations.toml");
+        SchedulerFixture {
+            _dirs: vec![repo, worktrees, state_dir],
+            shared,
+            automations,
+            state_path,
+        }
+    }
+
+    fn local_at(h: u32, m: u32) -> chrono::DateTime<chrono::Local> {
+        use chrono::TimeZone;
+        chrono::Local
+            .with_ymd_and_hms(2026, 6, 15, h, m, 0)
+            .single()
+            .unwrap()
+    }
+
+    async fn scheduled_worktrees(shared: &Arc<Shared>) -> usize {
+        let reg = shared.registry.lock().await;
+        reg.worktrees
+            .values()
+            .filter(|v| v.prompt_slug.as_deref() == Some("scout"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn scheduled_automation_due_starts_one_worktree() {
+        let f = scheduler_fixture("proj", Some("true")).await;
+        scheduler::tick(&f.shared, &f.automations, &f.state_path, local_at(9, 5)).await;
+        assert_eq!(scheduled_worktrees(&f.shared).await, 1);
+        let state = scheduler::state::load(&f.state_path);
+        assert_eq!(state["scout"].last_outcome, "started");
+        assert_eq!(state["scout"].last_fired, local_at(9, 0).fixed_offset());
+    }
+
+    #[tokio::test]
+    async fn scheduled_automation_failing_when_starts_nothing() {
+        let f = scheduler_fixture("proj", Some("false")).await;
+        scheduler::tick(&f.shared, &f.automations, &f.state_path, local_at(9, 5)).await;
+        assert_eq!(scheduled_worktrees(&f.shared).await, 0);
+        assert!(
+            scheduler::state::load(&f.state_path).is_empty(),
+            "an unmet condition must not use up the slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduled_automation_same_slot_twice_starts_one() {
+        let f = scheduler_fixture("proj", None).await;
+        scheduler::tick(&f.shared, &f.automations, &f.state_path, local_at(9, 5)).await;
+        scheduler::tick(&f.shared, &f.automations, &f.state_path, local_at(9, 6)).await;
+        assert_eq!(scheduled_worktrees(&f.shared).await, 1);
+    }
+
+    #[tokio::test]
+    async fn scheduled_automation_unknown_project_records_error() {
+        let f = scheduler_fixture("nope", None).await;
+        let mut sub = f.shared.events.subscribe();
+        scheduler::tick(&f.shared, &f.automations, &f.state_path, local_at(9, 5)).await;
+        assert!(matches!(
+            sub.try_recv(),
+            Ok(SupervisorMsg::Error { message, .. }) if message.contains("unknown project")
+        ));
+        let state = scheduler::state::load(&f.state_path);
+        assert!(state["scout"]
+            .last_outcome
+            .starts_with("error: unknown project"));
+        assert_eq!(scheduled_worktrees(&f.shared).await, 0);
     }
 }

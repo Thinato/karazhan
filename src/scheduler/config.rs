@@ -1,0 +1,214 @@
+//! `[[automations]]` entries in the global config, and their validation.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use chrono::{NaiveTime, TimeDelta, Weekday};
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_WHEN_TIMEOUT_SECS: u64 = 10;
+pub const DEFAULT_CATCH_UP_MINUTES: u64 = 120;
+
+const ALL_DAYS: [Weekday; 7] = [
+    Weekday::Mon,
+    Weekday::Tue,
+    Weekday::Wed,
+    Weekday::Thu,
+    Weekday::Fri,
+    Weekday::Sat,
+    Weekday::Sun,
+];
+
+/// One `[[automations]]` entry exactly as written in config TOML.
+///
+/// Days and times stay strings so a typo costs only that one entry (warn +
+/// skip in [`compile`]) instead of failing the whole config file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutomationRule {
+    pub name: String,
+    pub project: String,
+    pub prompt: String,
+    pub days: Vec<String>,
+    pub at: Vec<String>,
+    pub when: Option<String>,
+    pub when_timeout_seconds: Option<u64>,
+    pub catch_up_minutes: Option<u64>,
+    pub enabled: Option<bool>,
+}
+
+/// An enabled automation that passed validation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Automation {
+    pub name: String,
+    pub project: String,
+    pub prompt: String,
+    pub days: Vec<Weekday>,
+    pub at: Vec<NaiveTime>,
+    pub when: Option<String>,
+    pub when_timeout: Duration,
+    pub catch_up: TimeDelta,
+}
+
+/// Validate raw `[[automations]]` entries, dropping disabled ones silently and
+/// invalid ones with a warning.  The first entry with a given name wins.
+pub fn compile(rules: &[AutomationRule]) -> Vec<Automation> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (i, rule) in rules.iter().enumerate() {
+        let name = rule.name.trim();
+        let label = if name.is_empty() {
+            format!("automations[{i}]")
+        } else {
+            name.to_string()
+        };
+        match validate(rule) {
+            Err(why) => tracing::warn!("automations: `{label}` {why} — skipped"),
+            Ok(_) if !seen.insert(name.to_string()) => {
+                tracing::warn!("automations: duplicate name `{label}` — skipped")
+            }
+            Ok(None) => {}
+            Ok(Some(a)) => out.push(a),
+        }
+    }
+    out
+}
+
+fn validate(rule: &AutomationRule) -> Result<Option<Automation>, String> {
+    for (field, value) in [
+        ("name", &rule.name),
+        ("project", &rule.project),
+        ("prompt", &rule.prompt),
+    ] {
+        if value.trim().is_empty() {
+            return Err(format!("has no `{field}`"));
+        }
+    }
+    let days = if rule.days.is_empty() {
+        ALL_DAYS.to_vec()
+    } else {
+        rule.days
+            .iter()
+            .map(|d| {
+                d.parse::<Weekday>()
+                    .map_err(|_| format!("has unknown day `{d}`"))
+            })
+            .collect::<Result<_, _>>()?
+    };
+    if rule.at.is_empty() {
+        return Err("has no `at` time".to_string());
+    }
+    let at = rule
+        .at
+        .iter()
+        .map(|t| {
+            NaiveTime::parse_from_str(t, "%H:%M")
+                .map_err(|_| format!("has invalid time `{t}` (want HH:MM)"))
+        })
+        .collect::<Result<_, _>>()?;
+    if rule.enabled == Some(false) {
+        return Ok(None);
+    }
+    let catch_up_minutes = rule.catch_up_minutes.unwrap_or(DEFAULT_CATCH_UP_MINUTES);
+    let catch_up = i64::try_from(catch_up_minutes)
+        .ok()
+        .and_then(TimeDelta::try_minutes)
+        .unwrap_or(TimeDelta::MAX);
+    Ok(Some(Automation {
+        name: rule.name.trim().to_string(),
+        project: rule.project.clone(),
+        prompt: rule.prompt.clone(),
+        days,
+        at,
+        when: rule.when.clone().filter(|w| !w.trim().is_empty()),
+        when_timeout: Duration::from_secs(
+            rule.when_timeout_seconds
+                .unwrap_or(DEFAULT_WHEN_TIMEOUT_SECS),
+        ),
+        catch_up,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(name: &str) -> AutomationRule {
+        AutomationRule {
+            name: name.to_string(),
+            project: "core".to_string(),
+            prompt: "scout".to_string(),
+            at: vec!["09:00".to_string()],
+            ..AutomationRule::default()
+        }
+    }
+
+    #[test]
+    fn defaults_fill_in() {
+        let a = &compile(&[rule("scout")])[0];
+        assert_eq!(a.days, ALL_DAYS.to_vec());
+        assert_eq!(a.at, vec![NaiveTime::from_hms_opt(9, 0, 0).unwrap()]);
+        assert_eq!(a.when_timeout, Duration::from_secs(10));
+        assert_eq!(a.catch_up, TimeDelta::minutes(120));
+        assert!(a.when.is_none());
+    }
+
+    #[test]
+    fn explicit_fields_are_parsed() {
+        let mut r = rule("scout");
+        r.days = vec!["mon".to_string(), "fri".to_string()];
+        r.at = vec!["09:00".to_string(), "13:30".to_string()];
+        r.when = Some("true".to_string());
+        r.when_timeout_seconds = Some(3);
+        r.catch_up_minutes = Some(5);
+        let a = &compile(&[r])[0];
+        assert_eq!(a.days, vec![Weekday::Mon, Weekday::Fri]);
+        assert_eq!(a.at[1], NaiveTime::from_hms_opt(13, 30, 0).unwrap());
+        assert_eq!(a.when.as_deref(), Some("true"));
+        assert_eq!(a.when_timeout, Duration::from_secs(3));
+        assert_eq!(a.catch_up, TimeDelta::minutes(5));
+    }
+
+    #[test]
+    fn invalid_entries_are_skipped() {
+        let mut bad_day = rule("a");
+        bad_day.days = vec!["funday".to_string()];
+        let mut bad_time = rule("b");
+        bad_time.at = vec!["25:00".to_string()];
+        let mut no_at = rule("c");
+        no_at.at.clear();
+        let mut no_project = rule("d");
+        no_project.project.clear();
+        let mut no_prompt = rule("e");
+        no_prompt.prompt = " ".to_string();
+        let no_name = rule("");
+        let rules = [
+            bad_day,
+            bad_time,
+            no_at,
+            no_project,
+            no_prompt,
+            no_name,
+            rule("ok"),
+        ];
+        let compiled = compile(&rules);
+        assert_eq!(compiled.len(), 1);
+        assert_eq!(compiled[0].name, "ok");
+    }
+
+    #[test]
+    fn duplicate_name_keeps_first() {
+        let mut second = rule("scout");
+        second.prompt = "other".to_string();
+        let compiled = compile(&[rule("scout"), second]);
+        assert_eq!(compiled.len(), 1);
+        assert_eq!(compiled[0].prompt, "scout");
+    }
+
+    #[test]
+    fn disabled_entry_is_dropped() {
+        let mut r = rule("scout");
+        r.enabled = Some(false);
+        assert!(compile(&[r]).is_empty());
+    }
+}
