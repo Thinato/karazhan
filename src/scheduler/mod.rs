@@ -99,7 +99,7 @@ pub fn list(shared: &Shared, now: DateTime<Local>) -> Vec<AutomationView> {
 /// still running its `when`.
 pub async fn run_now(shared: &Arc<Shared>, name: &str, now: DateTime<Local>) -> AutomationOutcome {
     let Some(a) = shared.automations.iter().find(|a| a.name == name) else {
-        return AutomationOutcome::Error(format!("unknown automation `{name}`"));
+        return AutomationOutcome::Error("unknown automation".to_string());
     };
     let Some(state_path) = shared.automations_state.as_deref() else {
         return AutomationOutcome::Error("cannot resolve a state dir (HOME unset)".to_string());
@@ -139,8 +139,8 @@ async fn fire(
 
     if let Some(command) = &a.when {
         if let Err(e) = daemon::run_shell(command, &root, a.when_timeout, &[]).await {
-            tracing::info!(automation = %a.name, "automations: condition not met ({e})");
-            let outcome = AutomationOutcome::ConditionNotMet(e.to_string());
+            let outcome = AutomationOutcome::ConditionNotMet(format!("`when` {e}"));
+            tracing::info!(automation = %a.name, "automations: {outcome}");
             if slot.is_none() {
                 if let Err(e) = save(&outcome) {
                     tracing::warn!("automations: cannot save state for `{}`: {e:#}", a.name);

@@ -414,18 +414,27 @@ pub fn automations(run: Option<String>) -> Result<()> {
                     print!("{}", automations_table(&automations, chrono::Local::now()));
                     return Ok(());
                 }
-                SupervisorMsg::AutomationRun {
-                    name,
-                    outcome: ipc::AutomationOutcome::Started,
-                } => {
-                    println!("{name}: started");
+                SupervisorMsg::AutomationRun { name, outcome } => {
+                    let line = outcome_line(&name, &outcome);
+                    if outcome != ipc::AutomationOutcome::Started {
+                        bail!(line);
+                    }
+                    println!("{line}");
                     return Ok(());
                 }
-                SupervisorMsg::AutomationRun { name, outcome } => bail!("{name}: {outcome}"),
                 _ => {}
             }
         }
     })
+}
+
+/// `karazhan automations run` output.  An error is already reported as one
+/// (`Error: …`), so it is not labelled again.
+fn outcome_line(name: &str, outcome: &ipc::AutomationOutcome) -> String {
+    match outcome {
+        ipc::AutomationOutcome::Error(why) => format!("{name}: {why}"),
+        other => format!("{name}: {other}"),
+    }
 }
 
 /// Render `karazhan automations` output, with times in the local zone of `now`.
@@ -557,6 +566,23 @@ mod tests {
     use super::*;
     use crate::worktree::WorktreeStatus;
     use std::path::PathBuf;
+
+    #[test]
+    fn outcome_line_labels_each_outcome_once() {
+        use ipc::AutomationOutcome::*;
+        assert_eq!(outcome_line("scout", &Started), "scout: started");
+        assert_eq!(
+            outcome_line(
+                "gated",
+                &ConditionNotMet("`when` exited with status 3".into())
+            ),
+            "gated: condition not met: `when` exited with status 3"
+        );
+        assert_eq!(
+            outcome_line("nope", &Error("unknown automation".into())),
+            "nope: unknown automation"
+        );
+    }
 
     #[test]
     fn automations_table_aligns_columns() {

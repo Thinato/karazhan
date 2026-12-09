@@ -2409,7 +2409,10 @@ impl std::fmt::Display for SetupError {
 ///
 /// stdout/stderr are NEVER inherited to the terminal.
 ///
-/// - non-zero exit → `Err` carrying the captured stderr tail.
+/// Error messages have no subject ("exited with status 3", "timed out after
+/// 10s") so each caller can name what it ran.
+///
+/// - non-zero exit → `Err("exited with status N: <stderr tail>")`.
 /// - timeout       → child is killed; `Err("timed out after {secs}s")`.
 /// - success       → `Ok(())`.
 pub(crate) async fn run_shell(
@@ -2435,7 +2438,7 @@ pub(crate) async fn run_shell(
         Ok(c) => c,
         Err(e) => {
             return Err(SetupError {
-                message: format!("failed to spawn command: {e}"),
+                message: format!("failed to spawn: {e}"),
             });
         }
     };
@@ -2503,17 +2506,25 @@ pub(crate) async fn run_shell(
             };
             match wait_result {
                 Ok(status) if status.success() => Ok(()),
-                Ok(status) => {
-                    let base = format!("setup command exited with status {status}");
-                    Err(SetupError {
-                        message: compose_setup_error(base, &stderr_tail),
-                    })
-                }
+                Ok(status) => Err(SetupError {
+                    message: compose_setup_error(describe_exit(status), &stderr_tail),
+                }),
                 Err(e) => Err(SetupError {
-                    message: format!("failed to await setup command: {e}"),
+                    message: format!("failed to wait: {e}"),
                 }),
             }
         }
+    }
+}
+
+/// "exited with status 3" or "killed by signal 9", without the std
+/// `ExitStatus` Display's own "exit status:" prefix.
+fn describe_exit(status: std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(code), _) => format!("exited with status {code}"),
+        (None, Some(signal)) => format!("killed by signal {signal}"),
+        (None, None) => status.to_string(),
     }
 }
 
@@ -4510,13 +4521,19 @@ mod tests {
         )
         .await;
         match r {
-            Err(e) => assert!(
-                e.message.contains("boom"),
-                "expected 'boom' in error, got: {}",
-                e.message
-            ),
+            Err(e) => assert_eq!(e.message, "exited with status 1: boom"),
             Ok(()) => panic!("expected Err for non-zero exit"),
         }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn run_shell_failure_messages_have_no_subject() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exit = run_shell("exit 3", dir.path(), Duration::from_secs(5), &[]).await;
+        assert_eq!(exit.unwrap_err().message, "exited with status 3");
+        let killed = run_shell("kill -9 $$", dir.path(), Duration::from_secs(5), &[]).await;
+        assert_eq!(killed.unwrap_err().message, "killed by signal 9");
     }
 
     #[tokio::test]
@@ -4895,11 +4912,13 @@ mod tests {
             },
         )
         .await;
-        assert!(matches!(
+        assert_eq!(
             reply,
-            SupervisorMsg::AutomationRun { outcome: AutomationOutcome::Error(why), .. }
-                if why.contains("unknown automation")
-        ));
+            SupervisorMsg::AutomationRun {
+                name: "nope".to_string(),
+                outcome: AutomationOutcome::Error("unknown automation".to_string()),
+            }
+        );
         assert_eq!(scheduled_worktrees(&f.shared).await, 0);
     }
 
@@ -4907,7 +4926,10 @@ mod tests {
     async fn run_automation_failing_when_replies_condition_not_met() {
         let f = scheduler_fixture("proj", Some("false")).await;
         let outcome = scheduler::run_now(&f.shared, "scout", local_at(9, 5)).await;
-        assert!(matches!(outcome, AutomationOutcome::ConditionNotMet(_)));
+        assert_eq!(
+            outcome,
+            AutomationOutcome::ConditionNotMet("`when` exited with status 1".to_string())
+        );
         assert_eq!(scheduled_worktrees(&f.shared).await, 0);
         let state = scheduler::state::load(&f.state_path);
         assert!(state["scout"]
