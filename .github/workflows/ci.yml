@@ -34,7 +34,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test
+        # DISCLAIMER: a job cancelled by timeout-minutes keeps no log; failing the step keeps it, with libtest's "running for over 60 seconds" lines naming a hung test (#14).
+        run: timeout -k 10s 8m cargo test
 
       - name: Build
         run: cargo build
