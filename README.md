@@ -328,7 +328,7 @@ all of these hold:
 - its agent is not running a turn: an interactive agent that finished its turn
   and waits (`needs_review`) counts as finished, as do `idle` and `error`;
 - it has no open PR: no PR, or a merged or closed one. A worktree whose PR
-  status hasn't been fetched yet (the watcher started by the TUI fetches it) is
+  status hasn't been fetched yet (by the GitHub watcher the daemon starts) is
   kept;
 - nothing has changed its status, name or PR number for more than `keep_days`
   days. PR polling doesn't count as a change.
@@ -375,6 +375,12 @@ time: each start takes a lock (`supervisor.lock`, next to the socket), and a
 copy that finds it taken — say the TUI started a daemon first — exits with
 status 0. The service manager restarts it, and it takes over once the running
 daemon stops.
+
+The daemon also starts the GitHub watcher (`karazhan --watcher`, which polls PR
+and CI status) if it isn't running, at startup and again every hour while
+automations are configured, so PR statuses stay current with no TUI open. The
+watcher is single-instance the same way (`watcher.lock`), so the TUI and the
+daemon can both try to start it. `karazhan --stop-watcher` stops it.
 
 macOS (launchd), `~/Library/LaunchAgents/dev.karazhan.supervisor.plist`, then
 `launchctl load ~/Library/LaunchAgents/dev.karazhan.supervisor.plist`:

@@ -84,7 +84,17 @@ pub fn run_watcher() -> Result<()> {
 
     let _tracing_guard = init_watcher_tracing(&logfile)?;
 
-    // Single-instance guard: exit cleanly if a healthy watcher already runs.
+    // Taken before the pidfile check, which is check-then-act: the TUI and the
+    // daemon can both start a watcher at the same moment.  Held until exit.
+    let lockfile = sock_dir.join("watcher.lock");
+    let Some(_instance_lock) = crate::daemon::try_lock_instance(&lockfile)
+        .with_context(|| format!("failed to lock {}", lockfile.display()))?
+    else {
+        tracing::warn!("watcher: another watcher holds the lock — exiting");
+        return Ok(());
+    };
+
+    // Also exit if a watcher from before the lock (≤ 0.8.0) is still alive.
     if another_watcher_alive(&pidfile) {
         tracing::warn!("watcher: another watcher is already running — exiting");
         return Ok(());
@@ -195,7 +205,8 @@ fn init_watcher_tracing(logfile: &Path) -> Result<tracing_appender::non_blocking
 
 /// Ensure a watcher process is running, spawning one if not.
 ///
-/// Called by the TUI client on startup (after it attaches to the daemon).  The
+/// Called by the TUI client on startup (after it attaches to the daemon), and
+/// by the daemon at startup and on each hourly sweep.  The
 /// watcher's lifetime is deliberately INDEPENDENT of the session daemon: it is
 /// spawned detached (double-fork, no `kill_on_drop`) so restarting or crashing
 /// the daemon never touches it, and vice-versa.  Double-spawns are harmless — the
@@ -203,12 +214,19 @@ fn init_watcher_tracing(logfile: &Path) -> Result<tracing_appender::non_blocking
 pub fn ensure_watcher_running() -> Result<()> {
     let sock_dir = ipc::ensure_sock_dir().context("failed to create socket directory")?;
     let pidfile = ipc::watcher_pidfile_path(&sock_dir.join("sock"));
-    if another_watcher_alive(&pidfile) {
-        tracing::debug!("client: watcher already running");
-        return Ok(());
+    ensure_watcher(&pidfile, spawn_watcher_process).map(|_| ())
+}
+
+/// Call `spawn` unless `pidfile` names a live watcher.  Returns whether it
+/// spawned.
+fn ensure_watcher(pidfile: &Path, spawn: impl FnOnce() -> Result<()>) -> Result<bool> {
+    if another_watcher_alive(pidfile) {
+        tracing::debug!("watcher already running");
+        return Ok(false);
     }
-    tracing::info!("client: no watcher running — spawning one");
-    spawn_watcher_process()
+    tracing::info!("no watcher running — spawning one");
+    spawn()?;
+    Ok(true)
 }
 
 /// Spawn a detached `karazhan --watcher` process (double-fork + setsid so it is
@@ -361,6 +379,24 @@ mod tests {
         std::fs::write(&pidfile, std::process::id().to_string()).expect("write");
         // Our own pid is alive but must NOT count as a conflicting instance.
         assert!(!another_watcher_alive(&pidfile));
+    }
+
+    #[test]
+    fn ensure_watcher_spawns_only_without_a_live_watcher() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pidfile = dir.path().join("watcher.pid");
+        let spawned = std::cell::Cell::new(0);
+        let spawn = || {
+            spawned.set(spawned.get() + 1);
+            Ok(())
+        };
+
+        assert!(ensure_watcher(&pidfile, spawn).unwrap(), "no pidfile");
+        std::fs::write(&pidfile, "2147483647").unwrap();
+        assert!(ensure_watcher(&pidfile, spawn).unwrap(), "dead pid");
+        std::fs::write(&pidfile, std::os::unix::process::parent_id().to_string()).unwrap();
+        assert!(!ensure_watcher(&pidfile, spawn).unwrap(), "live watcher");
+        assert_eq!(spawned.get(), 2);
     }
 
     #[test]
