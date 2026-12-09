@@ -1294,7 +1294,7 @@ async fn handle_client_msg(shared: &Arc<Shared>, msg: ClientMsg) {
             prompt_slug,
             prompt_body,
         } => {
-            new_worktree(shared, project, prompt_slug, prompt_body).await;
+            new_worktree(shared, project, prompt_slug, prompt_body, None).await;
         }
         ClientMsg::AddProject { path } => {
             add_project(shared, &path).await;
@@ -1816,12 +1816,14 @@ async fn set_pr_number(shared: &Arc<Shared>, path: &Path, pr: Option<u64>) {
 /// namespaced as `<base>/<owner>/<project>/<uuid>`, create a detached worktree
 /// there, record the prompt slug + name, refresh the registry, and broadcast.
 /// When `prompt_body` is `Some`, additionally drive the agent on the new
-/// worktree (same path as `RunPrompt`).
+/// worktree (same path as `RunPrompt`).  `automation` names the
+/// `[[automations]]` entry starting it, recorded for cleanup.
 pub(crate) async fn new_worktree(
     shared: &Arc<Shared>,
     project: String,
     prompt_slug: Option<String>,
     prompt_body: Option<String>,
+    automation: Option<String>,
 ) {
     // Resolve the target project's base dir + worktree settings up-front (clone
     // what we need so we don't hold the projects lock across git/state I/O).
@@ -1875,14 +1877,15 @@ pub(crate) async fn new_worktree(
 
     // Record the prompt slug onto the project's persisted state (name stays
     // "Unnamed").
-    if prompt_slug.is_some() {
+    if prompt_slug.is_some() || automation.is_some() {
         let result = state::update(&root, |st| {
             if let Some(w) = st.worktrees.iter_mut().find(|w| w.path == canonical) {
                 w.prompt_slug = prompt_slug.clone();
+                w.automation = automation;
             }
         });
         if let Err(e) = result {
-            tracing::warn!("daemon: failed to persist new worktree prompt_slug: {e}");
+            tracing::warn!("daemon: failed to persist new worktree metadata: {e}");
         }
     }
 
@@ -1997,7 +2000,7 @@ async fn set_worktree_name(shared: &Arc<Shared>, path: &Path, name: String) {
 
 /// `RemoveWorktree` — remove via the manager (always force), drop state + registry,
 /// rebuild watch-set, and broadcast a fresh Snapshot.
-async fn remove_worktree(shared: &Arc<Shared>, path: &Path, _force: bool) {
+pub(crate) async fn remove_worktree(shared: &Arc<Shared>, path: &Path, _force: bool) {
     let Some(root) = shared.project_root_for(path).await else {
         shared.error(
             Some(path.to_path_buf()),
@@ -2855,6 +2858,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             session_id: None,
+            automation: None,
         };
         {
             let mut reg = shared.registry.lock().await;
@@ -3937,6 +3941,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             session_id: None,
+            automation: None,
         };
         {
             let mut reg = shared.registry.lock().await;
@@ -4869,6 +4874,14 @@ mod tests {
         let f = scheduler_fixture("proj", Some("true")).await;
         scheduler::tick(&f.shared, local_at(9, 5)).await;
         assert_eq!(scheduled_worktrees(&f.shared).await, 1);
+        let root = primary_root(&f.shared).await;
+        let started = state::load(&root).unwrap().worktrees;
+        assert!(
+            started
+                .iter()
+                .any(|w| w.automation.as_deref() == Some("scout")),
+            "the worktree records the automation that started it"
+        );
         let state = scheduler::state::load(&f.state_path);
         assert_eq!(state["scout"].last_outcome, "started");
         assert_eq!(
@@ -5038,5 +5051,86 @@ mod tests {
         assert_eq!(outcome, AutomationOutcome::Started);
         scheduler::tick(&f.shared, local_at(9, 5)).await;
         assert_eq!(scheduled_worktrees(&f.shared).await, 2);
+    }
+
+    /// A detached worktree in the fixture's project whose persisted metadata
+    /// is then changed by `edit`.
+    async fn seed_worktree_state(
+        f: &SchedulerFixture,
+        edit: impl FnOnce(&mut crate::worktree::model::Worktree),
+    ) -> PathBuf {
+        let root = primary_root(&f.shared).await;
+        let path = f._dirs[1].path().join(uuid::Uuid::new_v4().to_string());
+        let created = WorktreeManager::new(root.clone())
+            .create_detached(&path)
+            .unwrap();
+        state::update(&root, |st| {
+            let w = st
+                .worktrees
+                .iter_mut()
+                .find(|w| w.path == created.path)
+                .unwrap();
+            edit(w);
+        })
+        .unwrap();
+        created.path
+    }
+
+    #[tokio::test]
+    async fn cleanup_removes_only_finished_old_automation_worktrees() {
+        let f = scheduler_fixture("proj", None).await;
+        let now = chrono::Utc::now();
+        let old = now - chrono::TimeDelta::days(4);
+        let automation = |status: WorktreeStatus, pr_status: PrStatus| {
+            move |w: &mut crate::worktree::model::Worktree| {
+                w.automation = Some("scout".to_string());
+                w.status = status;
+                w.pr_status = pr_status;
+                w.updated_at = old;
+            }
+        };
+        let idle_no_pr =
+            seed_worktree_state(&f, automation(WorktreeStatus::Idle, PrStatus::NoPr)).await;
+        let review_merged = seed_worktree_state(
+            &f,
+            automation(WorktreeStatus::NeedsReview, PrStatus::Merged),
+        )
+        .await;
+        let open_pr =
+            seed_worktree_state(&f, automation(WorktreeStatus::Idle, PrStatus::Open)).await;
+        let running =
+            seed_worktree_state(&f, automation(WorktreeStatus::Running, PrStatus::NoPr)).await;
+        let recent = seed_worktree_state(&f, |w| {
+            automation(WorktreeStatus::Idle, PrStatus::NoPr)(w);
+            w.updated_at = now - chrono::TimeDelta::days(2);
+        })
+        .await;
+        let manual = seed_worktree_state(&f, |w| {
+            w.pr_status = PrStatus::NoPr;
+            w.updated_at = old;
+        })
+        .await;
+        f.shared.rebuild_registry().await;
+
+        scheduler::cleanup::sweep(&f.shared, now).await;
+
+        assert!(
+            !idle_no_pr.exists(),
+            "old idle worktree without a PR is removed"
+        );
+        assert!(
+            !review_merged.exists(),
+            "an agent waiting after its turn with a merged PR is removed"
+        );
+        assert!(open_pr.exists(), "an open PR keeps its worktree");
+        assert!(running.exists(), "a running agent keeps its worktree");
+        assert!(recent.exists(), "younger than keep_days is kept");
+        assert!(
+            manual.exists(),
+            "a worktree started by hand is never touched"
+        );
+        let reg = f.shared.registry.lock().await;
+        assert!(!reg.worktrees.contains_key(&idle_no_pr));
+        assert!(reg.worktrees.contains_key(&manual));
     }
 }

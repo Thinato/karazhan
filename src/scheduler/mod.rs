@@ -1,6 +1,7 @@
 //! Scheduled automations: the daemon starts a worktree from a library prompt
 //! at set local times (`[[automations]]` in the global config).
 
+pub mod cleanup;
 pub mod config;
 mod slot;
 pub mod state;
@@ -17,14 +18,16 @@ use crate::prompts::store::PromptStore;
 use config::Automation;
 
 const TICK: Duration = Duration::from_secs(30);
+const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
 
-/// Start the scheduler loop for the enabled automations on `shared`, if any.
+/// Start the scheduler loop (fire due automations every 30 s, clean up
+/// finished automation worktrees hourly) if any automation is configured.
 /// It exits once `shutdown_rx` turns true.
 pub fn spawn(shared: Arc<Shared>, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
-    let enabled = shared.automations.iter().filter(|a| a.enabled).count();
-    if enabled == 0 {
+    if shared.automations.is_empty() {
         return;
     }
+    let enabled = shared.automations.iter().filter(|a| a.enabled).count();
     let Some(state_path) = shared.automations_state.as_deref() else {
         tracing::warn!("automations: cannot resolve a state dir (HOME unset), scheduler off");
         return;
@@ -37,9 +40,12 @@ pub fn spawn(shared: Arc<Shared>, mut shutdown_rx: tokio::sync::watch::Receiver<
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut sweeper = tokio::time::interval(SWEEP_EVERY);
+        sweeper.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = ticker.tick() => tick(&shared, Local::now()).await,
+                _ = sweeper.tick() => cleanup::sweep(&shared, chrono::Utc::now()).await,
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         tracing::info!("automations: shutdown signal received, exiting");
@@ -163,6 +169,7 @@ async fn fire(
         a.project.clone(),
         Some(a.prompt.clone()),
         Some(body),
+        Some(a.name.clone()),
     )
     .await;
     AutomationOutcome::Started

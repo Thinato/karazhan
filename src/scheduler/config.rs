@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_WHEN_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_CATCH_UP_MINUTES: u64 = 120;
+pub const DEFAULT_KEEP_DAYS: u64 = 3;
 
 const ALL_DAYS: [Weekday; 7] = [
     Weekday::Mon,
@@ -34,6 +35,7 @@ pub struct AutomationRule {
     pub when: Option<String>,
     pub when_timeout_seconds: Option<u64>,
     pub catch_up_minutes: Option<u64>,
+    pub keep_days: Option<u64>,
     pub enabled: Option<bool>,
 }
 
@@ -49,6 +51,8 @@ pub struct Automation {
     pub when: Option<String>,
     pub when_timeout: Duration,
     pub catch_up: TimeDelta,
+    /// How long a finished worktree it started is kept (`keep_days`).
+    pub keep_for: TimeDelta,
 }
 
 /// Validate raw `[[automations]]` entries, dropping invalid ones with a
@@ -111,6 +115,10 @@ fn validate(rule: &AutomationRule) -> Result<Automation, String> {
         .ok()
         .and_then(TimeDelta::try_minutes)
         .unwrap_or(TimeDelta::MAX);
+    let keep_for = i64::try_from(rule.keep_days.unwrap_or(DEFAULT_KEEP_DAYS))
+        .ok()
+        .and_then(TimeDelta::try_days)
+        .unwrap_or(TimeDelta::MAX);
     Ok(Automation {
         name: rule.name.trim().to_string(),
         enabled: rule.enabled.unwrap_or(true),
@@ -124,6 +132,7 @@ fn validate(rule: &AutomationRule) -> Result<Automation, String> {
                 .unwrap_or(DEFAULT_WHEN_TIMEOUT_SECS),
         ),
         catch_up,
+        keep_for,
     })
 }
 
@@ -148,6 +157,7 @@ mod tests {
         assert_eq!(a.at, vec![NaiveTime::from_hms_opt(9, 0, 0).unwrap()]);
         assert_eq!(a.when_timeout, Duration::from_secs(10));
         assert_eq!(a.catch_up, TimeDelta::minutes(120));
+        assert_eq!(a.keep_for, TimeDelta::days(3));
         assert!(a.when.is_none());
     }
 
@@ -159,12 +169,14 @@ mod tests {
         r.when = Some("true".to_string());
         r.when_timeout_seconds = Some(3);
         r.catch_up_minutes = Some(5);
+        r.keep_days = Some(0);
         let a = &compile(&[r])[0];
         assert_eq!(a.days, vec![Weekday::Mon, Weekday::Fri]);
         assert_eq!(a.at[1], NaiveTime::from_hms_opt(13, 30, 0).unwrap());
         assert_eq!(a.when.as_deref(), Some("true"));
         assert_eq!(a.when_timeout, Duration::from_secs(3));
         assert_eq!(a.catch_up, TimeDelta::minutes(5));
+        assert_eq!(a.keep_for, TimeDelta::zero());
     }
 
     #[test]

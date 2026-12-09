@@ -97,6 +97,7 @@ impl WorktreeManager {
             created_at: now,
             updated_at: now,
             session_id: None,
+            automation: None,
         };
 
         // Persist to state.
@@ -157,6 +158,7 @@ impl WorktreeManager {
             created_at: now,
             updated_at: now,
             session_id: None,
+            automation: None,
         };
 
         // Persist to state.

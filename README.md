@@ -293,6 +293,7 @@ at      = ["09:00", "13:00"]             # required, local time HH:MM, at least 
 when    = "nc -z db.internal 5432"       # optional, `sh -c` in the project root; exit 0 = go
 when_timeout_seconds = 10                # optional, default 10
 catch_up_minutes     = 120               # optional, default 120
+keep_days            = 3                 # optional, default 3 — see "Cleanup"
 enabled              = true              # optional, default true
 ```
 
@@ -311,6 +312,22 @@ wakes at 09:40 still runs the 09:00 job, but not yesterday's.
   UI, and recorded as fired, so it doesn't repeat every 30 seconds.
 - An entry with an unknown day, a bad time, no `at`, or a name already used
   is skipped with a warning in the log.
+
+**Cleanup.** Each worktree an automation starts records the automation's name.
+Once an hour (and when the daemon starts) the daemon removes such a worktree,
+the same way deleting it in the TUI does (its terminal sessions end too), when
+all of these hold:
+
+- its agent is not running a turn: an interactive agent that finished its turn
+  and waits (`needs_review`) counts as finished, as do `idle` and `error`;
+- it has no open PR: no PR, or a merged or closed one. A worktree whose PR
+  status hasn't been fetched yet (the watcher started by the TUI fetches it) is
+  kept;
+- nothing has changed its status, name or PR number for more than `keep_days`
+  days. PR polling doesn't count as a change.
+
+Worktrees started by hand are never removed, and neither are those of an
+automation that is no longer in the config.
 
 The daemon reads `[[automations]]` when it starts: after editing them, restart it
 (`karazhan --stop-daemon`, then open the TUI or let the service manager start it).
