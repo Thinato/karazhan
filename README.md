@@ -339,9 +339,11 @@ last fired time alone, so it never takes the place of the next scheduled run.
 Automations only fire while the daemon runs. The TUI starts it on demand;
 `karazhan --supervisor` runs it in the foreground, which is what a service
 manager wants. Set `PATH` so the daemon finds `claude`, `gh` and `git` —
-without `claude` it falls back to the mock agent. If a daemon the TUI started
-is already running, the service's copy exits and is restarted until it can
-take over.
+without `claude` it falls back to the mock agent. Only one daemon runs at a
+time: each start takes a lock (`supervisor.lock`, next to the socket), and a
+copy that finds it taken — say the TUI started a daemon first — exits with
+status 0. The service manager restarts it, and it takes over once the running
+daemon stops.
 
 macOS (launchd), `~/Library/LaunchAgents/dev.karazhan.supervisor.plist`, then
 `launchctl load ~/Library/LaunchAgents/dev.karazhan.supervisor.plist`:
