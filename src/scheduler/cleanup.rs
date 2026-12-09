@@ -46,13 +46,15 @@ pub async fn sweep(shared: &Arc<Shared>, now: DateTime<Utc>) {
                 .as_ref()
                 .and_then(|name| shared.automations.iter().find(|a| &a.name == name));
             if automation.is_some_and(|a| expired(&wt, a.keep_for, now)) {
-                expired_paths.push((wt.automation.clone().unwrap_or_default(), wt.path));
+                let merged = wt.pr_status == PrStatus::Merged;
+                let name = wt.automation.unwrap_or_default();
+                expired_paths.push((name, wt.path, merged));
             }
         }
     }
-    for (name, path) in expired_paths {
+    for (name, path, merged) in expired_paths {
         let check = path.clone();
-        let unsaved = tokio::task::spawn_blocking(move || unsaved_work(&check))
+        let unsaved = tokio::task::spawn_blocking(move || unsaved_work(&check, merged))
             .await
             .unwrap_or_else(|e| Some(format!("check failed: {e}")));
         if let Some(why) = unsaved {
@@ -67,7 +69,11 @@ pub async fn sweep(shared: &Arc<Shared>, now: DateTime<Utc>) {
 /// Why the worktree at `path` must not be deleted: uncommitted or untracked
 /// changes (ignored files don't count), or a `HEAD` with commits on no remote.
 /// A git failure is a reason too.  `None` means nothing would be lost.
-fn unsaved_work(path: &Path) -> Option<String> {
+///
+/// With `pr_merged`, commits on no remote are allowed: a squash merge lands
+/// the work under a new commit and deletes the branch, so the originals are
+/// on no remote even though nothing is lost.
+fn unsaved_work(path: &Path, pr_merged: bool) -> Option<String> {
     let git = |args: &[&str]| {
         let out = Command::new("git")
             .arg("-C")
@@ -91,6 +97,9 @@ fn unsaved_work(path: &Path) -> Option<String> {
             return Some("uncommitted or untracked changes".to_string())
         }
         Ok(_) => {}
+    }
+    if pr_merged {
+        return None;
     }
     match git(&["rev-list", "--count", "HEAD", "--not", "--remotes"]) {
         Err(why) => Some(why),
@@ -142,10 +151,14 @@ mod tests {
         let repo = pushed_repo(dir.path());
         std::fs::create_dir(repo.join("node_modules")).unwrap();
         std::fs::write(repo.join("node_modules").join("big.js"), "x").unwrap();
-        assert_eq!(unsaved_work(&repo), None, "ignored files don't count");
+        assert_eq!(
+            unsaved_work(&repo, false),
+            None,
+            "ignored files don't count"
+        );
         git(&repo, &["checkout", "-q", "--detach"]);
         assert_eq!(
-            unsaved_work(&repo),
+            unsaved_work(&repo, false),
             None,
             "a detached HEAD on a pushed commit"
         );
@@ -157,11 +170,14 @@ mod tests {
         let repo = pushed_repo(dir.path());
         std::fs::write(repo.join("notes.txt"), "draft").unwrap();
         assert_eq!(
-            unsaved_work(&repo).as_deref(),
+            unsaved_work(&repo, false).as_deref(),
             Some("uncommitted or untracked changes")
         );
         git(&repo, &["add", "notes.txt"]);
-        assert!(unsaved_work(&repo).is_some(), "staged but not committed");
+        assert!(
+            unsaved_work(&repo, false).is_some(),
+            "staged but not committed"
+        );
     }
 
     #[test]
@@ -174,15 +190,36 @@ mod tests {
             &["commit", "-q", "--allow-empty", "-m", "local work"],
         );
         assert_eq!(
-            unsaved_work(&repo).as_deref(),
+            unsaved_work(&repo, false).as_deref(),
             Some("1 commit(s) not on any remote")
+        );
+    }
+
+    #[test]
+    fn merged_pr_allows_commits_on_no_remote_but_not_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = pushed_repo(dir.path());
+        git(&repo, &["checkout", "-q", "--detach"]);
+        git(
+            &repo,
+            &["commit", "-q", "--allow-empty", "-m", "squash-merged work"],
+        );
+        assert_eq!(unsaved_work(&repo, true), None);
+        assert!(
+            unsaved_work(&repo, false).is_some(),
+            "a closed, unmerged PR still keeps them"
+        );
+        std::fs::write(repo.join("notes.txt"), "draft").unwrap();
+        assert_eq!(
+            unsaved_work(&repo, true).as_deref(),
+            Some("uncommitted or untracked changes")
         );
     }
 
     #[test]
     fn git_failure_counts_as_unsaved() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(unsaved_work(&dir.path().join("missing")).is_some());
+        assert!(unsaved_work(&dir.path().join("missing"), true).is_some());
     }
 
     fn wt(status: WorktreeStatus, pr_status: PrStatus, idle_days: i64) -> Worktree {
