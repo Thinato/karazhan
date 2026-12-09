@@ -644,7 +644,7 @@ impl Shared {
             projects
                 .iter()
                 .map(|p| {
-                    let list = match p.manager.list() {
+                    let mut list = match p.manager.list() {
                         Ok(l) => l,
                         Err(e) => {
                             tracing::warn!(
@@ -654,6 +654,10 @@ impl Shared {
                             Vec::new()
                         }
                     };
+                    // Root (git lists it first) and hand-made worktrees before
+                    // automation ones; the stable sort keeps git's order within
+                    // each group so squares don't move between snapshots.
+                    list.sort_by_key(|w| w.automation.is_some());
                     (p.name.clone(), list)
                 })
                 .collect()
@@ -1294,7 +1298,7 @@ async fn handle_client_msg(shared: &Arc<Shared>, msg: ClientMsg) {
             prompt_slug,
             prompt_body,
         } => {
-            new_worktree(shared, project, prompt_slug, prompt_body, None).await;
+            new_worktree(shared, project, prompt_slug, prompt_body, None, None).await;
         }
         ClientMsg::AddProject { path } => {
             add_project(shared, &path).await;
@@ -1817,13 +1821,15 @@ async fn set_pr_number(shared: &Arc<Shared>, path: &Path, pr: Option<u64>) {
 /// there, record the prompt slug + name, refresh the registry, and broadcast.
 /// When `prompt_body` is `Some`, additionally drive the agent on the new
 /// worktree (same path as `RunPrompt`).  `automation` names the
-/// `[[automations]]` entry starting it, recorded for cleanup.
+/// `[[automations]]` entry starting it, recorded for cleanup and used in the
+/// folder name; `name` replaces the default "Unnamed".
 pub(crate) async fn new_worktree(
     shared: &Arc<Shared>,
     project: String,
     prompt_slug: Option<String>,
     prompt_body: Option<String>,
     automation: Option<String>,
+    name: Option<String>,
 ) {
     // Resolve the target project's base dir + worktree settings up-front (clone
     // what we need so we don't hold the projects lock across git/state I/O).
@@ -1848,11 +1854,13 @@ pub(crate) async fn new_worktree(
     // built-in default).
     let (setup_command, setup_timeout) = resolve_setup(&project_worktree, &shared.config.worktree);
 
-    // Build `<base>/<owner>/<project>/<uuid>` — consistent whether the base
+    // Build `<base>/<owner>/<project>/<folder>` — consistent whether the base
     // comes from the XDG default or an explicit `worktrees_dir` override.
     let owner = projects::git_owner(&root);
-    let uuid = uuid::Uuid::new_v4().to_string();
-    let path = base.join(&owner).join(&project).join(&uuid);
+    let path = base
+        .join(&owner)
+        .join(&project)
+        .join(worktree_folder(automation.as_deref(), uuid::Uuid::new_v4()));
     let parent = path.parent().expect("path always has a parent");
 
     if let Err(e) = std::fs::create_dir_all(parent) {
@@ -1875,13 +1883,14 @@ pub(crate) async fn new_worktree(
     };
     let canonical = created.path.clone();
 
-    // Record the prompt slug onto the project's persisted state (name stays
-    // "Unnamed").
-    if prompt_slug.is_some() || automation.is_some() {
+    if prompt_slug.is_some() || automation.is_some() || name.is_some() {
         let result = state::update(&root, |st| {
             if let Some(w) = st.worktrees.iter_mut().find(|w| w.path == canonical) {
                 w.prompt_slug = prompt_slug.clone();
                 w.automation = automation;
+                if let Some(name) = name {
+                    w.name = name;
+                }
             }
         });
         if let Err(e) = result {
@@ -2092,6 +2101,31 @@ pub(crate) async fn remove_worktree(shared: &Arc<Shared>, path: &Path, _force: b
 // ---------------------------------------------------------------------------
 // Interactive claude in the terminal pane
 // ---------------------------------------------------------------------------
+
+/// Folder name for a new worktree: `auto-<automation>-<uuid>` for one an
+/// automation starts (the name reduced to `[A-Za-z0-9_-]`), `kara-<uuid>`
+/// otherwise.  Only the persisted `automation` marker identifies automation
+/// worktrees; the folder name is for people.
+fn worktree_folder(automation: Option<&str>, uuid: uuid::Uuid) -> String {
+    let Some(name) = automation else {
+        return format!("kara-{uuid}");
+    };
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(40)
+        .collect();
+    match safe.trim_matches('-') {
+        "" => format!("auto-{uuid}"),
+        safe => format!("auto-{safe}-{uuid}"),
+    }
+}
 
 /// Whether new worktrees run `agent` interactively in their first terminal.
 /// Only a real claude (not the Mock fallback) takes the session-id/settings
@@ -3195,11 +3229,13 @@ mod tests {
         assert_eq!(wt.branch, "HEAD");
         assert!(wt.prompt_slug.is_none());
 
-        // The leaf directory name is a parseable UUID v4.
+        // A worktree made from the TUI lives in `kara-<uuid>`.
         let dir_name = wt.path.file_name().unwrap().to_string_lossy();
         assert!(
-            uuid::Uuid::parse_str(&dir_name).is_ok(),
-            "leaf dir name should be a uuid, got {dir_name}"
+            dir_name
+                .strip_prefix("kara-")
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()),
+            "leaf dir name should be kara-<uuid>, got {dir_name}"
         );
     }
 
@@ -4064,11 +4100,12 @@ mod tests {
         );
         let wt = created[0];
 
-        // UUID leaf.
-        let uuid_part = wt.path.file_name().unwrap().to_string_lossy();
+        // `kara-<uuid>` leaf.
+        let leaf = wt.path.file_name().unwrap().to_string_lossy();
         assert!(
-            uuid::Uuid::parse_str(&uuid_part).is_ok(),
-            "leaf should be a UUID, got {uuid_part}"
+            leaf.strip_prefix("kara-")
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()),
+            "leaf should be kara-<uuid>, got {leaf}"
         );
     }
 
@@ -4876,11 +4913,17 @@ mod tests {
         assert_eq!(scheduled_worktrees(&f.shared).await, 1);
         let root = primary_root(&f.shared).await;
         let started = state::load(&root).unwrap().worktrees;
+        let started = started
+            .iter()
+            .find(|w| w.automation.as_deref() == Some("scout"))
+            .expect("the worktree records the automation that started it");
+        assert_eq!(started.name, "scout · Mon 09:00", "named after the slot");
+        let folder = started.path.file_name().unwrap().to_string_lossy();
         assert!(
-            started
-                .iter()
-                .any(|w| w.automation.as_deref() == Some("scout")),
-            "the worktree records the automation that started it"
+            folder
+                .strip_prefix("auto-scout-")
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()),
+            "folder should be auto-scout-<uuid>, got {folder}"
         );
         let state = scheduler::state::load(&f.state_path);
         assert_eq!(state["scout"].last_outcome, "started");
@@ -5049,6 +5092,19 @@ mod tests {
         let f = scheduler_fixture("proj", None).await;
         let outcome = scheduler::run_now(&f.shared, "scout", local_at(9, 2)).await;
         assert_eq!(outcome, AutomationOutcome::Started);
+        let root = primary_root(&f.shared).await;
+        let names: Vec<String> = state::load(&root)
+            .unwrap()
+            .worktrees
+            .into_iter()
+            .filter(|w| w.automation.is_some())
+            .map(|w| w.name)
+            .collect();
+        assert_eq!(
+            names,
+            ["scout · Mon 09:02"],
+            "a manual run is named after its start"
+        );
         scheduler::tick(&f.shared, local_at(9, 5)).await;
         assert_eq!(scheduled_worktrees(&f.shared).await, 2);
     }
@@ -5162,5 +5218,62 @@ mod tests {
         let reg = f.shared.registry.lock().await;
         assert!(!reg.worktrees.contains_key(&idle_no_pr));
         assert!(reg.worktrees.contains_key(&manual));
+    }
+
+    #[test]
+    fn worktree_folder_names_who_started_it() {
+        let id = uuid::Uuid::parse_str("1a2b3c4d-0000-4000-8000-000000000000").unwrap();
+        assert_eq!(worktree_folder(None, id), format!("kara-{id}"));
+        assert_eq!(
+            worktree_folder(Some("scout"), id),
+            format!("auto-scout-{id}")
+        );
+        assert_eq!(
+            worktree_folder(Some("nightly/../clean up!"), id),
+            format!("auto-nightly----clean-up-{id}")
+        );
+        assert_eq!(worktree_folder(Some("../"), id), format!("auto-{id}"));
+    }
+
+    #[tokio::test]
+    async fn project_order_is_root_then_manual_then_automation() {
+        let f = scheduler_fixture("proj", None).await;
+        let root = primary_root(&f.shared).await;
+        scheduler::run_now(&f.shared, "scout", local_at(9, 2)).await;
+        handle_client_msg(
+            &f.shared,
+            ClientMsg::NewWorktree {
+                project: "proj".to_string(),
+                prompt_slug: None,
+                prompt_body: None,
+            },
+        )
+        .await;
+        scheduler::run_now(&f.shared, "scout", local_at(9, 3)).await;
+        f.shared.rebuild_registry().await;
+
+        let reg = f.shared.registry.lock().await;
+        let folders: Vec<String> = reg
+            .order
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(folders.len(), 4, "{folders:?}");
+        assert_eq!(
+            reg.order[0].canonicalize().unwrap(),
+            root.canonicalize().unwrap(),
+            "root first: {folders:?}"
+        );
+        assert!(folders[1].starts_with("kara-"), "{folders:?}");
+        assert!(folders[2].starts_with("auto-scout-"), "{folders:?}");
+        assert!(folders[3].starts_with("auto-scout-"), "{folders:?}");
+        let order_before = reg.order.clone();
+        drop(reg);
+        f.shared.rebuild_registry().await;
+        assert_eq!(
+            f.shared.registry.lock().await.order,
+            order_before,
+            "the order is stable across snapshots"
+        );
     }
 }

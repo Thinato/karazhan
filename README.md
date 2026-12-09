@@ -120,6 +120,13 @@ While that claude is open, `c`, `p`, `i`, `R` and auto-continue paste their
 prompt into it instead of starting a headless run. Custom agent commands keep
 the headless background flow (and get a plain shell in session 1).
 
+Worktree folders tell you who made them: `kara-<uuid>/` for ones made from the
+TUI, `auto-<automation>-<uuid>/` for ones an automation started (whose card is
+named `<automation> · <Ddd HH:MM>`, the scheduled time or the start of a manual
+run). Older worktrees keep their bare `<uuid>/` folders. Within each project the
+grid shows the main checkout first, then worktrees made by hand, then
+automation worktrees.
+
 Claude asks to trust each new folder (default: *No, exit*). Trust is inherited
 from parent directories, so run `claude` once in your worktrees base dir and
 accept to skip the prompt for every worktree.

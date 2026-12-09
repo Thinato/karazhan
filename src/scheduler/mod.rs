@@ -170,6 +170,11 @@ async fn fire(
         Some(a.prompt.clone()),
         Some(body),
         Some(a.name.clone()),
+        Some(format!(
+            "{} · {}",
+            a.name,
+            slot.unwrap_or(now).format("%a %H:%M")
+        )),
     )
     .await;
     AutomationOutcome::Started
