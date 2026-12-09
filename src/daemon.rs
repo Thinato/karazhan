@@ -30,6 +30,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use nix::errno::Errno;
+use nix::fcntl::{Flock, FlockArg};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
@@ -726,6 +728,24 @@ async fn serve() -> Result<()> {
 
     tracing::info!(pid = std::process::id(), "supervisor daemon starting");
 
+    // Taken before the pidfile and socket are touched, and held until the
+    // process exits: the pidfile check below is check-then-act, so two
+    // racing starts could both pass it and both run a scheduler.
+    let lockfile = sock_dir.join("supervisor.lock");
+    let _instance_lock = match try_lock_instance(&lockfile)
+        .with_context(|| format!("failed to lock {}", lockfile.display()))?
+    {
+        Some(lock) => lock,
+        None => {
+            tracing::warn!(
+                lockfile = %lockfile.display(),
+                "daemon: another supervisor holds the lock — exiting without binding"
+            );
+            drop(_tracing_guard);
+            std::process::exit(0);
+        }
+    };
+
     // Boot guard: refuse to start (and refuse to steal the socket) if another
     // daemon is already alive.  We test the pidfile's PID with signal 0 — if it
     // is still running, a healthy daemon owns the socket, so we exit cleanly
@@ -874,6 +894,22 @@ async fn serve() -> Result<()> {
                 );
             }
         }
+    }
+}
+
+/// Take the single-instance lock: an exclusive, non-blocking `flock` on
+/// `path`.  `Ok(None)` means another process holds it.  The lock lasts as
+/// long as the returned value, and the kernel releases it if the process dies.
+fn try_lock_instance(path: &Path) -> Result<Option<Flock<std::fs::File>>> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+        Ok(lock) => Ok(Some(lock)),
+        Err((_, Errno::EWOULDBLOCK)) => Ok(None),
+        Err((_, errno)) => Err(errno.into()),
     }
 }
 
@@ -3314,6 +3350,34 @@ mod tests {
         assert!(
             !stdout.contains(canonical.to_string_lossy().as_ref()),
             "removed worktree must not appear in git worktree list"
+        );
+    }
+
+    // -- Single-instance lock -------------------------------------------------
+
+    #[test]
+    fn instance_lock_admits_one_daemon_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("supervisor.lock");
+        let barrier = std::sync::Barrier::new(8);
+        let locks: Vec<_> = std::thread::scope(|s| {
+            let starts: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        try_lock_instance(&path).unwrap()
+                    })
+                })
+                .collect();
+            starts.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(locks.iter().filter(|l| l.is_some()).count(), 1);
+        assert!(try_lock_instance(&path).unwrap().is_none());
+
+        drop(locks);
+        assert!(
+            try_lock_instance(&path).unwrap().is_some(),
+            "a start after the holder exits takes over"
         );
     }
 
