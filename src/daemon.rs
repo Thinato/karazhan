@@ -187,6 +187,10 @@ pub struct Shared {
     pub hooks: Vec<Hook>,
     /// Embedded terminal sessions.
     pub pty: PtyHost,
+    /// Validated global `[[automations]]`, read once at startup.
+    pub automations: Vec<scheduler::config::Automation>,
+    /// Where automation last-fired state lives; `None` without a home dir.
+    pub automations_state: Option<PathBuf>,
 }
 
 impl Shared {
@@ -198,6 +202,7 @@ impl Shared {
         events: broadcast::Sender<SupervisorMsg>,
     ) -> Self {
         let hooks = hooks::compile(&config.hooks, "config.toml");
+        let automations = scheduler::config::compile(&config.automations);
         Self {
             projects: Mutex::new(projects),
             registry: Mutex::new(Registry::empty()),
@@ -206,6 +211,8 @@ impl Shared {
             pty: PtyHost::new(events.clone()),
             events,
             hooks,
+            automations,
+            automations_state: scheduler::state::default_path(),
         }
     }
 
@@ -1187,6 +1194,16 @@ async fn conn_loop(
                         ipc::write_frame_async(write_half, &reply).await?;
                     }
                 }
+                Some(ClientMsg::ListAutomations) => {
+                    let automations = scheduler::list(shared, chrono::Local::now());
+                    let reply = SupervisorMsg::Automations { automations };
+                    ipc::write_frame_async(write_half, &reply).await?;
+                }
+                Some(ClientMsg::RunAutomation { name }) => {
+                    let outcome = scheduler::run_now(shared, &name, chrono::Local::now()).await;
+                    let reply = SupervisorMsg::AutomationRun { name, outcome };
+                    ipc::write_frame_async(write_half, &reply).await?;
+                }
                 Some(msg) => {
                     let is_shutdown = matches!(msg, ClientMsg::Shutdown);
                     handle_client_msg(shared, msg).await;
@@ -1274,8 +1291,8 @@ async fn handle_client_msg(shared: &Arc<Shared>, msg: ClientMsg) {
         ClientMsg::Shutdown => {
             // Handled by the caller (signals serve() to exit); nothing here.
         }
-        // Per-connection: handled by handle_conn via `shared.pty`.
-        ClientMsg::Term(_) => {}
+        // Per-connection: handled by `conn_loop`, which replies to the sender.
+        ClientMsg::Term(_) | ClientMsg::ListAutomations | ClientMsg::RunAutomation { .. } => {}
         ClientMsg::AgentEvent {
             worktree_path,
             slot,
@@ -2392,7 +2409,10 @@ impl std::fmt::Display for SetupError {
 ///
 /// stdout/stderr are NEVER inherited to the terminal.
 ///
-/// - non-zero exit → `Err` carrying the captured stderr tail.
+/// Error messages have no subject ("exited with status 3", "timed out after
+/// 10s") so each caller can name what it ran.
+///
+/// - non-zero exit → `Err("exited with status N: <stderr tail>")`.
 /// - timeout       → child is killed; `Err("timed out after {secs}s")`.
 /// - success       → `Ok(())`.
 pub(crate) async fn run_shell(
@@ -2418,7 +2438,7 @@ pub(crate) async fn run_shell(
         Ok(c) => c,
         Err(e) => {
             return Err(SetupError {
-                message: format!("failed to spawn command: {e}"),
+                message: format!("failed to spawn: {e}"),
             });
         }
     };
@@ -2486,17 +2506,25 @@ pub(crate) async fn run_shell(
             };
             match wait_result {
                 Ok(status) if status.success() => Ok(()),
-                Ok(status) => {
-                    let base = format!("setup command exited with status {status}");
-                    Err(SetupError {
-                        message: compose_setup_error(base, &stderr_tail),
-                    })
-                }
+                Ok(status) => Err(SetupError {
+                    message: compose_setup_error(describe_exit(status), &stderr_tail),
+                }),
                 Err(e) => Err(SetupError {
-                    message: format!("failed to await setup command: {e}"),
+                    message: format!("failed to wait: {e}"),
                 }),
             }
         }
+    }
+}
+
+/// "exited with status 3" or "killed by signal 9", without the std
+/// `ExitStatus` Display's own "exit status:" prefix.
+fn describe_exit(status: std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(code), _) => format!("exited with status {code}"),
+        (None, Some(signal)) => format!("killed by signal {signal}"),
+        (None, None) => status.to_string(),
     }
 }
 
@@ -2686,6 +2714,7 @@ pub async fn wait_for_socket(path: &Path, timeout: std::time::Duration) -> Resul
 mod tests {
     use super::*;
     use crate::github::mock::MockGh;
+    use crate::ipc::AutomationOutcome;
     use std::process::Command;
     use std::time::Duration;
 
@@ -4492,13 +4521,19 @@ mod tests {
         )
         .await;
         match r {
-            Err(e) => assert!(
-                e.message.contains("boom"),
-                "expected 'boom' in error, got: {}",
-                e.message
-            ),
+            Err(e) => assert_eq!(e.message, "exited with status 1: boom"),
             Ok(()) => panic!("expected Err for non-zero exit"),
         }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn run_shell_failure_messages_have_no_subject() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exit = run_shell("exit 3", dir.path(), Duration::from_secs(5), &[]).await;
+        assert_eq!(exit.unwrap_err().message, "exited with status 3");
+        let killed = run_shell("kill -9 $$", dir.path(), Duration::from_secs(5), &[]).await;
+        assert_eq!(killed.unwrap_err().message, "killed by signal 9");
     }
 
     #[tokio::test]
@@ -4677,7 +4712,6 @@ mod tests {
     struct SchedulerFixture {
         _dirs: Vec<tempfile::TempDir>,
         shared: Arc<Shared>,
-        automations: Vec<scheduler::config::Automation>,
         state_path: PathBuf,
     }
 
@@ -4695,23 +4729,58 @@ mod tests {
         let worktrees = tempfile::tempdir().unwrap();
         let mut runtime = make_runtime("proj", root);
         runtime.project_config.worktrees_dir = Some(worktrees.path().to_path_buf());
-        let gh: Arc<dyn GhRunner> = Arc::new(MockGh::new(vec![]));
-        let shared = make_shared_with(vec![runtime], gh).await;
-        let automations = scheduler::config::compile(&[scheduler::config::AutomationRule {
-            name: "scout".to_string(),
-            project: project.to_string(),
-            prompt: "scout".to_string(),
-            at: vec!["09:00".to_string()],
-            when: when.map(str::to_string),
-            ..Default::default()
-        }]);
+        let config = Config {
+            automations: vec![scheduler::config::AutomationRule {
+                name: "scout".to_string(),
+                project: project.to_string(),
+                prompt: "scout".to_string(),
+                at: vec!["09:00".to_string()],
+                when: when.map(str::to_string),
+                ..Default::default()
+            }],
+            ..Config::default()
+        };
         let state_dir = tempfile::tempdir().unwrap();
         let state_path = state_dir.path().join("automations.toml");
+        let (events, _rx) = broadcast::channel::<SupervisorMsg>(BROADCAST_CAP);
+        let gh: Arc<dyn GhRunner> = Arc::new(MockGh::new(vec![]));
+        let mut shared = Shared::new(vec![runtime], gh, config, events);
+        shared.automations_state = Some(state_path.clone());
+        let shared = Arc::new(shared);
+        shared.rebuild_registry().await;
         SchedulerFixture {
             _dirs: vec![repo, worktrees, state_dir],
             shared,
-            automations,
             state_path,
+        }
+    }
+
+    /// Send `msg` over a real connection and return the per-connection
+    /// automation reply, skipping broadcasts.
+    async fn ask_automations(shared: &Arc<Shared>, msg: ClientMsg) -> SupervisorMsg {
+        let (mut client, server) = UnixStream::pair().expect("socket pair");
+        let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
+        tokio::spawn(handle_conn(Arc::clone(shared), server, shutdown_tx));
+        let hello = HandshakeReq {
+            protocol: ipc::PROTOCOL_VERSION,
+            client_pid: 1,
+        };
+        ipc::write_frame_async(&mut client, &hello).await.unwrap();
+        let resp: HandshakeResp = ipc::read_frame_async(&mut client).await.unwrap();
+        assert!(matches!(resp, HandshakeResp::Ok { .. }));
+        ipc::write_frame_async(&mut client, &msg).await.unwrap();
+        loop {
+            let reply: SupervisorMsg =
+                tokio::time::timeout(Duration::from_secs(10), ipc::read_frame_async(&mut client))
+                    .await
+                    .expect("automation reply")
+                    .unwrap();
+            if matches!(
+                reply,
+                SupervisorMsg::Automations { .. } | SupervisorMsg::AutomationRun { .. }
+            ) {
+                return reply;
+            }
         }
     }
 
@@ -4734,17 +4803,20 @@ mod tests {
     #[tokio::test]
     async fn scheduled_automation_due_starts_one_worktree() {
         let f = scheduler_fixture("proj", Some("true")).await;
-        scheduler::tick(&f.shared, &f.automations, &f.state_path, local_at(9, 5)).await;
+        scheduler::tick(&f.shared, local_at(9, 5)).await;
         assert_eq!(scheduled_worktrees(&f.shared).await, 1);
         let state = scheduler::state::load(&f.state_path);
         assert_eq!(state["scout"].last_outcome, "started");
-        assert_eq!(state["scout"].last_fired, local_at(9, 0).fixed_offset());
+        assert_eq!(
+            state["scout"].last_fired,
+            Some(local_at(9, 0).fixed_offset())
+        );
     }
 
     #[tokio::test]
     async fn scheduled_automation_failing_when_starts_nothing() {
         let f = scheduler_fixture("proj", Some("false")).await;
-        scheduler::tick(&f.shared, &f.automations, &f.state_path, local_at(9, 5)).await;
+        scheduler::tick(&f.shared, local_at(9, 5)).await;
         assert_eq!(scheduled_worktrees(&f.shared).await, 0);
         assert!(
             scheduler::state::load(&f.state_path).is_empty(),
@@ -4755,8 +4827,8 @@ mod tests {
     #[tokio::test]
     async fn scheduled_automation_same_slot_twice_starts_one() {
         let f = scheduler_fixture("proj", None).await;
-        scheduler::tick(&f.shared, &f.automations, &f.state_path, local_at(9, 5)).await;
-        scheduler::tick(&f.shared, &f.automations, &f.state_path, local_at(9, 6)).await;
+        scheduler::tick(&f.shared, local_at(9, 5)).await;
+        scheduler::tick(&f.shared, local_at(9, 6)).await;
         assert_eq!(scheduled_worktrees(&f.shared).await, 1);
     }
 
@@ -4764,7 +4836,7 @@ mod tests {
     async fn scheduled_automation_unknown_project_records_error() {
         let f = scheduler_fixture("nope", None).await;
         let mut sub = f.shared.events.subscribe();
-        scheduler::tick(&f.shared, &f.automations, &f.state_path, local_at(9, 5)).await;
+        scheduler::tick(&f.shared, local_at(9, 5)).await;
         assert!(matches!(
             sub.try_recv(),
             Ok(SupervisorMsg::Error { message, .. }) if message.contains("unknown project")
@@ -4774,5 +4846,133 @@ mod tests {
             .last_outcome
             .starts_with("error: unknown project"));
         assert_eq!(scheduled_worktrees(&f.shared).await, 0);
+    }
+
+    #[tokio::test]
+    async fn list_automations_replies_with_next_run_and_last_outcome() {
+        let f = scheduler_fixture("proj", None).await;
+        let SupervisorMsg::Automations { automations } =
+            ask_automations(&f.shared, ClientMsg::ListAutomations).await
+        else {
+            panic!("expected Automations");
+        };
+        assert_eq!(automations.len(), 1);
+        let view = &automations[0];
+        assert_eq!(
+            (view.name.as_str(), view.project.as_str()),
+            ("scout", "proj")
+        );
+        assert!(view.enabled);
+        assert!(view.next_run.is_some_and(|t| t > chrono::Local::now()));
+        assert_eq!(view.last_outcome, None);
+
+        scheduler::tick(&f.shared, local_at(9, 5)).await;
+        let SupervisorMsg::Automations { automations } =
+            ask_automations(&f.shared, ClientMsg::ListAutomations).await
+        else {
+            panic!("expected Automations");
+        };
+        assert_eq!(automations[0].last_outcome.as_deref(), Some("started"));
+        assert_eq!(
+            automations[0].last_fired,
+            Some(local_at(9, 0).fixed_offset())
+        );
+    }
+
+    #[tokio::test]
+    async fn run_automation_starts_a_worktree_and_replies_started() {
+        let f = scheduler_fixture("proj", Some("true")).await;
+        let reply = ask_automations(
+            &f.shared,
+            ClientMsg::RunAutomation {
+                name: "scout".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(
+            reply,
+            SupervisorMsg::AutomationRun {
+                name: "scout".to_string(),
+                outcome: AutomationOutcome::Started,
+            }
+        );
+        assert_eq!(scheduled_worktrees(&f.shared).await, 1);
+        let state = scheduler::state::load(&f.state_path);
+        assert_eq!(state["scout"].last_outcome, "manual run: started");
+        assert_eq!(state["scout"].last_fired, None);
+    }
+
+    #[tokio::test]
+    async fn run_automation_unknown_name_replies_error() {
+        let f = scheduler_fixture("proj", None).await;
+        let reply = ask_automations(
+            &f.shared,
+            ClientMsg::RunAutomation {
+                name: "nope".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(
+            reply,
+            SupervisorMsg::AutomationRun {
+                name: "nope".to_string(),
+                outcome: AutomationOutcome::Error("unknown automation".to_string()),
+            }
+        );
+        assert_eq!(scheduled_worktrees(&f.shared).await, 0);
+    }
+
+    #[tokio::test]
+    async fn run_automation_failing_when_replies_condition_not_met() {
+        let f = scheduler_fixture("proj", Some("false")).await;
+        let reply = ask_automations(
+            &f.shared,
+            ClientMsg::RunAutomation {
+                name: "scout".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(
+            reply,
+            SupervisorMsg::AutomationRun {
+                name: "scout".to_string(),
+                outcome: AutomationOutcome::ConditionNotMet(
+                    "`when` exited with status 1".to_string()
+                ),
+            }
+        );
+        assert_eq!(scheduled_worktrees(&f.shared).await, 0);
+        let state = scheduler::state::load(&f.state_path);
+        assert!(state["scout"]
+            .last_outcome
+            .starts_with("manual run: condition not met"));
+        assert_eq!(state["scout"].last_fired, None);
+    }
+
+    #[tokio::test]
+    async fn list_shows_a_due_slot_waiting_on_when_as_next_run() {
+        let f = scheduler_fixture("proj", Some("false")).await;
+        scheduler::tick(&f.shared, local_at(9, 5)).await;
+        let view = &scheduler::list(&f.shared, local_at(9, 5))[0];
+        assert_eq!(
+            view.next_run,
+            Some(local_at(9, 0).fixed_offset()),
+            "09:00 can still fire while inside catch-up"
+        );
+        let later = &scheduler::list(&f.shared, local_at(11, 1))[0];
+        assert_eq!(
+            later.next_run.map(|t| t.naive_local()),
+            Some(local_at(9, 0).naive_local() + chrono::Days::new(1)),
+            "once catch-up is over the next run is tomorrow's"
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_run_keeps_the_next_scheduled_slot() {
+        let f = scheduler_fixture("proj", None).await;
+        let outcome = scheduler::run_now(&f.shared, "scout", local_at(9, 2)).await;
+        assert_eq!(outcome, AutomationOutcome::Started);
+        scheduler::tick(&f.shared, local_at(9, 5)).await;
+        assert_eq!(scheduled_worktrees(&f.shared).await, 2);
     }
 }

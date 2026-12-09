@@ -37,10 +37,11 @@ pub struct AutomationRule {
     pub enabled: Option<bool>,
 }
 
-/// An enabled automation that passed validation.
+/// An automation that passed validation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Automation {
     pub name: String,
+    pub enabled: bool,
     pub project: String,
     pub prompt: String,
     pub days: Vec<Weekday>,
@@ -50,8 +51,8 @@ pub struct Automation {
     pub catch_up: TimeDelta,
 }
 
-/// Validate raw `[[automations]]` entries, dropping disabled ones silently and
-/// invalid ones with a warning.  The first entry with a given name wins.
+/// Validate raw `[[automations]]` entries, dropping invalid ones with a
+/// warning.  The first entry with a given name wins.
 pub fn compile(rules: &[AutomationRule]) -> Vec<Automation> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -67,14 +68,13 @@ pub fn compile(rules: &[AutomationRule]) -> Vec<Automation> {
             Ok(_) if !seen.insert(name.to_string()) => {
                 tracing::warn!("automations: duplicate name `{label}` — skipped")
             }
-            Ok(None) => {}
-            Ok(Some(a)) => out.push(a),
+            Ok(a) => out.push(a),
         }
     }
     out
 }
 
-fn validate(rule: &AutomationRule) -> Result<Option<Automation>, String> {
+fn validate(rule: &AutomationRule) -> Result<Automation, String> {
     for (field, value) in [
         ("name", &rule.name),
         ("project", &rule.project),
@@ -106,16 +106,14 @@ fn validate(rule: &AutomationRule) -> Result<Option<Automation>, String> {
                 .map_err(|_| format!("has invalid time `{t}` (want HH:MM)"))
         })
         .collect::<Result<_, _>>()?;
-    if rule.enabled == Some(false) {
-        return Ok(None);
-    }
     let catch_up_minutes = rule.catch_up_minutes.unwrap_or(DEFAULT_CATCH_UP_MINUTES);
     let catch_up = i64::try_from(catch_up_minutes)
         .ok()
         .and_then(TimeDelta::try_minutes)
         .unwrap_or(TimeDelta::MAX);
-    Ok(Some(Automation {
+    Ok(Automation {
         name: rule.name.trim().to_string(),
+        enabled: rule.enabled.unwrap_or(true),
         project: rule.project.clone(),
         prompt: rule.prompt.clone(),
         days,
@@ -126,7 +124,7 @@ fn validate(rule: &AutomationRule) -> Result<Option<Automation>, String> {
                 .unwrap_or(DEFAULT_WHEN_TIMEOUT_SECS),
         ),
         catch_up,
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -206,9 +204,10 @@ mod tests {
     }
 
     #[test]
-    fn disabled_entry_is_dropped() {
+    fn disabled_entry_is_kept_as_disabled() {
         let mut r = rule("scout");
         r.enabled = Some(false);
-        assert!(compile(&[r]).is_empty());
+        assert!(!compile(&[r])[0].enabled);
+        assert!(compile(&[rule("scout")])[0].enabled);
     }
 }

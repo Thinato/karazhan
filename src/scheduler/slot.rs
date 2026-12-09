@@ -19,6 +19,20 @@ pub fn latest_slot<Tz: TimeZone>(a: &Automation, now: &DateTime<Tz>) -> Option<D
         .max()
 }
 
+/// The earliest scheduled local datetime strictly after `now`, with the same
+/// DST handling as [`latest_slot`].
+pub fn next_slot<Tz: TimeZone>(a: &Automation, now: &DateTime<Tz>) -> Option<DateTime<Tz>> {
+    let tz = now.timezone();
+    let today = now.date_naive();
+    (0..=7)
+        .filter_map(|ahead| today.checked_add_days(Days::new(ahead)))
+        .filter(|day| a.days.contains(&day.weekday()))
+        .flat_map(|day| a.at.iter().map(move |t| day.and_time(*t)))
+        .filter_map(|local| tz.from_local_datetime(&local).earliest())
+        .filter(|slot| slot > now)
+        .min()
+}
+
 /// The slot to fire at `now`: the latest slot, if it is newer than
 /// `last_fired` and no older than the automation's catch-up window.
 pub fn due<Tz: TimeZone>(
@@ -113,6 +127,23 @@ mod tests {
         assert_eq!(due(&a, &now, None), Some(now));
     }
 
+    #[test]
+    fn next_slot_is_strictly_after_now() {
+        let a = automation(&["mon", "fri"], &["09:00", "13:00"]);
+        let monday_nine = utc(2026, 6, 15, 9, 0);
+        assert_eq!(monday_nine.weekday(), Weekday::Mon);
+        assert_eq!(next_slot(&a, &monday_nine), Some(utc(2026, 6, 15, 13, 0)));
+        assert_eq!(
+            next_slot(&a, &utc(2026, 6, 15, 13, 0)),
+            Some(utc(2026, 6, 19, 9, 0)),
+            "after Monday's last time the next run is Friday's first"
+        );
+        assert_eq!(
+            next_slot(&a, &utc(2026, 6, 19, 14, 0)),
+            Some(utc(2026, 6, 22, 9, 0))
+        );
+    }
+
     /// Europe/London-like zone for 2026: UTC+1 from 03-29 01:00 UTC to
     /// 10-25 01:00 UTC, UTC+0 otherwise.
     #[derive(Debug, Clone, Copy)]
@@ -171,6 +202,14 @@ mod tests {
         let slot = latest_slot(&a, &now).unwrap();
         assert_eq!(slot.naive_local(), naive(2026, 3, 28, 1, 30));
         assert_eq!(due(&a, &now, None), None);
+    }
+
+    #[test]
+    fn next_slot_skips_dst_gap() {
+        let a = automation(&[], &["01:30"]);
+        let now = TestZone.from_utc_datetime(&naive(2026, 3, 28, 12, 0));
+        let next = next_slot(&a, &now).unwrap();
+        assert_eq!(next.naive_local(), naive(2026, 3, 30, 1, 30));
     }
 
     #[test]

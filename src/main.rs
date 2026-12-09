@@ -53,6 +53,24 @@ struct Args {
     /// start the TUI).
     #[arg(long)]
     stop_daemon: bool,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum Command {
+    /// List scheduled automations, or run one now (starts the daemon if needed)
+    Automations {
+        #[command(subcommand)]
+        action: Option<AutomationsAction>,
+    },
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum AutomationsAction {
+    /// Run an automation now, ignoring its schedule but still checking `when`
+    Run { name: String },
 }
 
 /// RAII guard that owns terminal raw mode + alternate screen.
@@ -136,6 +154,11 @@ fn main() -> Result<()> {
         return stop_watcher();
     }
 
+    let args = Args::parse();
+    if let Some(Command::Automations { action }) = args.command {
+        return client::automations(action.map(|AutomationsAction::Run { name }| name));
+    }
+
     // Otherwise build the client runtime and run the existing async TUI logic.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -176,8 +199,6 @@ fn stop_watcher() -> Result<()> {
 }
 
 async fn run_client() -> Result<()> {
-    let _args = Args::parse();
-
     // Initialise tracing before anything else (guard must live for the full
     // duration of main so the background writer thread keeps flushing).
     let _tracing_guard = init_tracing()?;
