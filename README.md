@@ -338,7 +338,10 @@ daemon log on each sweep: one with uncommitted or untracked changes (files
 matched by `.gitignore`, like `node_modules`, don't count), or whose `HEAD` has
 commits that aren't on any remote. If git can't answer, the worktree is kept
 too. In a project with no remote at all, every commit counts as unpushed, so
-nothing is removed.
+nothing is removed. The one exception: when the worktree's PR is merged, its
+commits being on no remote doesn't count, because a squash merge lands the work
+under a new commit and deletes the branch. Uncommitted or untracked changes
+still keep it; a closed, unmerged PR's commits still do too.
 
 Worktrees started by hand are never removed, and neither are those of an
 automation that is no longer in the config.

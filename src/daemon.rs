@@ -5200,6 +5200,20 @@ mod tests {
             &unpushed,
             &["commit", "-q", "--allow-empty", "-m", "local work"],
         );
+        let with_commit = |pr_status: PrStatus| {
+            let f = &f;
+            let git = &git;
+            async move {
+                let path =
+                    seed_worktree_state(f, automation(WorktreeStatus::Idle, pr_status)).await;
+                git(&path, &["commit", "-q", "--allow-empty", "-m", "pr work"]);
+                path
+            }
+        };
+        let squash_merged = with_commit(PrStatus::Merged).await;
+        let merged_dirty = with_commit(PrStatus::Merged).await;
+        std::fs::write(merged_dirty.join("after-merge.rs"), "fn more() {}").unwrap();
+        let closed_unpushed = with_commit(PrStatus::Closed).await;
         f.shared.rebuild_registry().await;
 
         scheduler::cleanup::sweep(&f.shared, now).await;
@@ -5223,6 +5237,18 @@ mod tests {
         assert!(
             unpushed.exists(),
             "commits on no remote keep an expired worktree"
+        );
+        assert!(
+            !squash_merged.exists(),
+            "a merged PR's commits on no remote don't keep it (squash merge)"
+        );
+        assert!(
+            merged_dirty.exists(),
+            "a merged PR with untracked changes is kept"
+        );
+        assert!(
+            closed_unpushed.exists(),
+            "a closed, unmerged PR's commits on no remote keep it"
         );
         let reg = f.shared.registry.lock().await;
         assert!(!reg.worktrees.contains_key(&idle_no_pr));
