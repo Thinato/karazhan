@@ -312,6 +312,9 @@ wakes at 09:40 still runs the 09:00 job, but not yesterday's.
 - An entry with an unknown day, a bad time, no `at`, or a name already used
   is skipped with a warning in the log.
 
+The daemon reads `[[automations]]` when it starts: after editing them, restart it
+(`karazhan --stop-daemon`, then open the TUI or let the service manager start it).
+
 The last fired time and outcome of each automation are kept in
 `$XDG_STATE_HOME/karazhan/automations.toml` (default
 `~/.local/state/karazhan/automations.toml`).
