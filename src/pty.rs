@@ -602,9 +602,9 @@ async fn run_session(
         // SIGHUP the foreground job and the shell's own group (the shell is a
         // session leader, so its pgid is its pid).
         if let Some(fg) = fg {
-            let _ = killpg(fg, Signal::SIGHUP);
+            signal_foreign_group(fg, Signal::SIGHUP);
         }
-        let _ = killpg(Pid::from_raw(session.pid as i32), Signal::SIGHUP);
+        signal_foreign_group(Pid::from_raw(session.pid as i32), Signal::SIGHUP);
     }
     lock(&session.state).master = None;
     // Closing the master hangs up the terminal.
@@ -615,7 +615,7 @@ async fn run_session(
             .is_err()
     {
         if let Some(fg) = fg {
-            let _ = killpg(fg, Signal::SIGKILL);
+            signal_foreign_group(fg, Signal::SIGKILL);
         }
         let _ = child.start_kill();
         let _ = child.wait().await;
@@ -624,9 +624,32 @@ async fn run_session(
     session.frames.send_replace(true);
 }
 
+/// DISCLAIMER: `killpg`, except for groups that aren't the session's: Linux's `tcgetpgrp`
+/// reports 0 when the terminal has no foreground group, and `killpg(0)` (or our
+/// own pgid) would signal this process's group, e.g. the test runner (#14).
+fn signal_foreign_group(pgid: Pid, signal: Signal) {
+    if is_foreign_group(pgid, nix::unistd::getpgrp()) {
+        let _ = killpg(pgid, signal);
+    }
+}
+
+fn is_foreign_group(pgid: Pid, own: Pid) -> bool {
+    pgid.as_raw() > 1 && pgid != own
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn never_signals_group_zero_init_or_our_own() {
+        let own = Pid::from_raw(4242);
+        assert!(!is_foreign_group(Pid::from_raw(0), own));
+        assert!(!is_foreign_group(Pid::from_raw(1), own));
+        assert!(!is_foreign_group(Pid::from_raw(-7), own));
+        assert!(!is_foreign_group(own, own));
+        assert!(is_foreign_group(Pid::from_raw(4243), own));
+    }
 
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -1126,8 +1149,10 @@ mod tests {
         let fd = session.state.lock().unwrap().master.unwrap();
         // SAFETY: the master stays open until the kill below.
         let fg_of = || tcgetpgrp(unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }).unwrap();
-        wait_until("sleep in the foreground", || fg_of() != shell).await;
+        let is_sleep = |fg: Pid| fg.as_raw() > 0 && fg != shell;
+        wait_until("sleep in the foreground", || is_sleep(fg_of())).await;
         let fg = fg_of();
+        assert!(is_sleep(fg));
 
         let reply = c.send(
             &host,
@@ -1302,7 +1327,7 @@ mod spike {
         let deadline = Instant::now() + Duration::from_secs(10);
         let fg = loop {
             let fg = tcgetpgrp(afd.get_ref()).unwrap();
-            if fg != shell {
+            if fg.as_raw() > 0 && fg != shell {
                 break fg;
             }
             assert!(Instant::now() < deadline, "fg pgrp never left the shell");
