@@ -750,7 +750,8 @@ pub(crate) mod tests {
     }
 
     /// The grid as the daemon orders a project: root, then a worktree made by
-    /// hand, then one an automation started (named `<automation> · <Ddd HH:MM>`).
+    /// hand, then one an automation started (named `<Ddd HH:MM> <automation>`,
+    /// time first so it survives truncation).
     #[test]
     fn grid_renders_root_manual_then_automation_worktrees() {
         use ratatui::{backend::TestBackend, Terminal};
@@ -762,8 +763,8 @@ pub(crate) mod tests {
             at("Unnamed", "core"),
             at("Unnamed", "kara-5e6f7a8b-0000-4000-8000-000000000000"),
             at(
-                "scout · Mon 09:00",
-                "auto-scout-1a2b3c4d-0000-4000-8000-000000000000",
+                "Mon 09:00 brick-scout",
+                "auto-brick-scout-1a2b3c4d-0000-4000-8000-000000000000",
             ),
         ];
         let mut terminal = Terminal::new(TestBackend::new(CELL_W * 3, 6)).unwrap();
@@ -797,8 +798,8 @@ pub(crate) mod tests {
             .find("Unnamed 5e6f7a8b")
             .expect("manual card, uuid suffix");
         let auto = names_row
-            .find("scout · Mon 09:00")
-            .expect("automation name");
+            .find("Mon 09:00 brick-s…")
+            .expect("automation card: run time first, long name truncated");
         assert!(root < manual && manual < auto, "{names_row}");
     }
 

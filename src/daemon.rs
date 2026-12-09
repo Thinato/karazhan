@@ -4917,7 +4917,7 @@ mod tests {
             .iter()
             .find(|w| w.automation.as_deref() == Some("scout"))
             .expect("the worktree records the automation that started it");
-        assert_eq!(started.name, "scout · Mon 09:00", "named after the slot");
+        assert_eq!(started.name, "Mon 09:00 scout", "named after the slot");
         let folder = started.path.file_name().unwrap().to_string_lossy();
         assert!(
             folder
@@ -5102,7 +5102,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["scout · Mon 09:02"],
+            ["Mon 09:02 scout"],
             "a manual run is named after its start"
         );
         scheduler::tick(&f.shared, local_at(9, 5)).await;

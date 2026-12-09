@@ -122,8 +122,8 @@ the headless background flow (and get a plain shell in session 1).
 
 Worktree folders tell you who made them: `kara-<uuid>/` for ones made from the
 TUI, `auto-<automation>-<uuid>/` for ones an automation started (whose card is
-named `<automation> · <Ddd HH:MM>`, the scheduled time or the start of a manual
-run). Older worktrees keep their bare `<uuid>/` folders. Within each project the
+named `<Ddd HH:MM> <automation>`, e.g. `Wed 09:00 brick-scout`: the scheduled
+time or the start of a manual run, first so it survives truncation). Older worktrees keep their bare `<uuid>/` folders. Within each project the
 grid shows the main checkout first, then worktrees made by hand, then
 automation worktrees.
 

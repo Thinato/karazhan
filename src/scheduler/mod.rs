@@ -171,9 +171,9 @@ async fn fire(
         Some(body),
         Some(a.name.clone()),
         Some(format!(
-            "{} · {}",
-            a.name,
-            slot.unwrap_or(now).format("%a %H:%M")
+            "{} {}",
+            slot.unwrap_or(now).format("%a %H:%M"),
+            a.name
         )),
     )
     .await;
