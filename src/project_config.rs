@@ -28,14 +28,18 @@ use crate::hooks::HookRule;
 /// No new crate: mirrors the manual XDG pattern used in `config.rs` and
 /// `projects.rs`.  Returns `None` only when both env vars are unset/empty.
 pub fn karazhan_data_root() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("karazhan"));
-        }
+    data_root_from(
+        std::env::var("XDG_DATA_HOME").ok(),
+        std::env::var("HOME").ok(),
+    )
+}
+
+fn data_root_from(xdg_data_home: Option<String>, home: Option<String>) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_data_home.filter(|x| !x.is_empty()) {
+        return Some(PathBuf::from(xdg).join("karazhan"));
     }
-    let home = std::env::var("HOME").ok()?;
     Some(
-        PathBuf::from(home)
+        PathBuf::from(home?)
             .join(".local")
             .join("share")
             .join("karazhan"),
@@ -195,15 +199,16 @@ impl ProjectConfig {
     /// where `<owner>` and `<project>` are applied in `new_worktree` after
     /// this function returns the base.
     pub fn worktrees_base(&self, repo_root: &Path) -> PathBuf {
+        self.worktrees_base_in(repo_root, karazhan_data_root())
+    }
+
+    fn worktrees_base_in(&self, repo_root: &Path, data_root: Option<PathBuf>) -> PathBuf {
         match &self.worktrees_dir {
             Some(dir) if dir.is_absolute() => dir.clone(),
             Some(dir) => repo_root.join(dir),
-            None => {
-                // Default: XDG data dir.
-                karazhan_data_root()
-                    .map(|r| r.join("worktrees"))
-                    .unwrap_or_else(|| repo_root.join(".karazhan").join("worktrees"))
-            }
+            None => data_root
+                .map(|r| r.join("worktrees"))
+                .unwrap_or_else(|| repo_root.join(".karazhan").join("worktrees")),
         }
     }
 
@@ -387,43 +392,39 @@ continue_args = ["--resume", "--flag-b"]
     // -----------------------------------------------------------------------
 
     #[test]
-    fn worktrees_base_default_uses_xdg_data_home() {
-        // When XDG_DATA_HOME is set, the default base must be under it.
-        // Use a temp env var manipulation scoped to this test thread.
-        // SAFETY: single-threaded test, no other threads touching this var.
-        let cfg = ProjectConfig::default();
-        let root = Path::new("/repo");
+    fn data_root_prefers_xdg_data_home() {
+        let root = data_root_from(Some("/fake/xdg".into()), Some("/home/u".into()));
+        assert_eq!(root, Some(PathBuf::from("/fake/xdg/karazhan")));
+    }
 
-        // Temporarily override env to get a deterministic path.
-        std::env::set_var("XDG_DATA_HOME", "/fake/xdg");
-        let base = cfg.worktrees_base(root);
-        std::env::remove_var("XDG_DATA_HOME");
+    #[test]
+    fn data_root_falls_back_to_home_local_share_when_xdg_unset_or_empty() {
+        let expected = Some(PathBuf::from("/home/u/.local/share/karazhan"));
+        assert_eq!(data_root_from(None, Some("/home/u".into())), expected);
+        assert_eq!(
+            data_root_from(Some(String::new()), Some("/home/u".into())),
+            expected
+        );
+    }
 
+    #[test]
+    fn data_root_is_none_without_xdg_or_home() {
+        assert_eq!(data_root_from(None, None), None);
+    }
+
+    #[test]
+    fn worktrees_base_default_is_under_data_root() {
+        let base = ProjectConfig::default().worktrees_base_in(
+            Path::new("/repo"),
+            Some(PathBuf::from("/fake/xdg/karazhan")),
+        );
         assert_eq!(base, Path::new("/fake/xdg/karazhan/worktrees"));
     }
 
     #[test]
-    fn worktrees_base_default_falls_back_to_home_local_share() {
-        // Without XDG_DATA_HOME, falls back to $HOME/.local/share/karazhan/worktrees.
-        let cfg = ProjectConfig::default();
-        let root = Path::new("/repo");
-
-        // Save and temporarily clear XDG_DATA_HOME.
-        let saved = std::env::var("XDG_DATA_HOME").ok();
-        std::env::remove_var("XDG_DATA_HOME");
-        let home = std::env::var("HOME").expect("HOME must be set in test env");
-        let base = cfg.worktrees_base(root);
-        // Restore.
-        if let Some(v) = saved {
-            std::env::set_var("XDG_DATA_HOME", v);
-        }
-
-        let expected = PathBuf::from(&home)
-            .join(".local")
-            .join("share")
-            .join("karazhan")
-            .join("worktrees");
-        assert_eq!(base, expected);
+    fn worktrees_base_without_data_root_falls_back_inside_repo() {
+        let base = ProjectConfig::default().worktrees_base_in(Path::new("/repo"), None);
+        assert_eq!(base, Path::new("/repo/.karazhan/worktrees"));
     }
 
     #[test]
@@ -448,14 +449,9 @@ continue_args = ["--resume", "--flag-b"]
 
     #[test]
     fn worktrees_base_default_path_does_not_include_repo_root() {
-        // The default base must NOT be inside the repo root.
-        let cfg = ProjectConfig::default();
         let root = Path::new("/my/project/repo");
-
-        std::env::set_var("XDG_DATA_HOME", "/fake/xdg");
-        let base = cfg.worktrees_base(root);
-        std::env::remove_var("XDG_DATA_HOME");
-
+        let base = ProjectConfig::default()
+            .worktrees_base_in(root, Some(PathBuf::from("/fake/xdg/karazhan")));
         assert!(
             !base.starts_with(root),
             "default base {base:?} must not be inside repo root {root:?}"
