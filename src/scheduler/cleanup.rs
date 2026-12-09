@@ -1,5 +1,7 @@
 //! Removal of finished worktrees that automations started.
 
+use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -49,8 +51,54 @@ pub async fn sweep(shared: &Arc<Shared>, now: DateTime<Utc>) {
         }
     }
     for (name, path) in expired_paths {
+        let check = path.clone();
+        let unsaved = tokio::task::spawn_blocking(move || unsaved_work(&check))
+            .await
+            .unwrap_or_else(|e| Some(format!("check failed: {e}")));
+        if let Some(why) = unsaved {
+            tracing::warn!(automation = %name, worktree = %path.display(), "automations: keeping expired worktree: {why}");
+            continue;
+        }
         tracing::info!(automation = %name, worktree = %path.display(), "automations: removing finished worktree");
         daemon::remove_worktree(shared, &path, true).await;
+    }
+}
+
+/// Why the worktree at `path` must not be deleted: uncommitted or untracked
+/// changes (ignored files don't count), or a `HEAD` with commits on no remote.
+/// A git failure is a reason too.  `None` means nothing would be lost.
+fn unsaved_work(path: &Path) -> Option<String> {
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(args)
+            .output()
+            .map_err(|e| format!("cannot run git: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "`git {}` failed: {}",
+                args.join(" "),
+                stderr.trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    match git(&["status", "--porcelain"]) {
+        Err(why) => return Some(why),
+        Ok(out) if !out.trim().is_empty() => {
+            return Some("uncommitted or untracked changes".to_string())
+        }
+        Ok(_) => {}
+    }
+    match git(&["rev-list", "--count", "HEAD", "--not", "--remotes"]) {
+        Err(why) => Some(why),
+        Ok(out) => match out.trim().parse::<u64>() {
+            Ok(0) => None,
+            Ok(n) => Some(format!("{n} commit(s) not on any remote")),
+            Err(_) => Some(format!("unexpected `git rev-list` output: {}", out.trim())),
+        },
     }
 }
 
@@ -58,6 +106,84 @@ pub async fn sweep(shared: &Arc<Shared>, now: DateTime<Utc>) {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// A repo with one commit pushed to a bare `origin`, both in `dir`.
+    fn pushed_repo(dir: &Path) -> PathBuf {
+        let origin = dir.join("origin.git");
+        let repo = dir.join("repo");
+        git(dir, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        git(dir, &["init", "-q", repo.to_str().unwrap()]);
+        git(&repo, &["config", "user.email", "test@karazhan.test"]);
+        git(&repo, &["config", "user.name", "Karazhan Test"]);
+        std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+        git(&repo, &["add", ".gitignore"]);
+        git(&repo, &["commit", "-q", "-m", "initial"]);
+        git(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&repo, &["push", "-q", "origin", "HEAD"]);
+        repo
+    }
+
+    #[test]
+    fn clean_and_pushed_has_nothing_unsaved() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = pushed_repo(dir.path());
+        std::fs::create_dir(repo.join("node_modules")).unwrap();
+        std::fs::write(repo.join("node_modules").join("big.js"), "x").unwrap();
+        assert_eq!(unsaved_work(&repo), None, "ignored files don't count");
+        git(&repo, &["checkout", "-q", "--detach"]);
+        assert_eq!(
+            unsaved_work(&repo),
+            None,
+            "a detached HEAD on a pushed commit"
+        );
+    }
+
+    #[test]
+    fn dirty_worktree_is_unsaved() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = pushed_repo(dir.path());
+        std::fs::write(repo.join("notes.txt"), "draft").unwrap();
+        assert_eq!(
+            unsaved_work(&repo).as_deref(),
+            Some("uncommitted or untracked changes")
+        );
+        git(&repo, &["add", "notes.txt"]);
+        assert!(unsaved_work(&repo).is_some(), "staged but not committed");
+    }
+
+    #[test]
+    fn unpushed_commit_is_unsaved() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = pushed_repo(dir.path());
+        git(&repo, &["checkout", "-q", "--detach"]);
+        git(
+            &repo,
+            &["commit", "-q", "--allow-empty", "-m", "local work"],
+        );
+        assert_eq!(
+            unsaved_work(&repo).as_deref(),
+            Some("1 commit(s) not on any remote")
+        );
+    }
+
+    #[test]
+    fn git_failure_counts_as_unsaved() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(unsaved_work(&dir.path().join("missing")).is_some());
+    }
 
     fn wt(status: WorktreeStatus, pr_status: PrStatus, idle_days: i64) -> Worktree {
         let now = Utc::now();

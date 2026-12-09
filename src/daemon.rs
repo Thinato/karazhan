@@ -5079,6 +5079,23 @@ mod tests {
     #[tokio::test]
     async fn cleanup_removes_only_finished_old_automation_worktrees() {
         let f = scheduler_fixture("proj", None).await;
+        let git = |dir: &Path, args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        let root = primary_root(&f.shared).await;
+        let origin = f._dirs[1].path().join("origin.git");
+        git(&root, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        git(
+            &root,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&root, &["push", "-q", "origin", "HEAD"]);
         let now = chrono::Utc::now();
         let old = now - chrono::TimeDelta::days(4);
         let automation = |status: WorktreeStatus, pr_status: PrStatus| {
@@ -5110,6 +5127,14 @@ mod tests {
             w.updated_at = old;
         })
         .await;
+        let dirty = seed_worktree_state(&f, automation(WorktreeStatus::Idle, PrStatus::NoPr)).await;
+        std::fs::write(dirty.join("half-done.rs"), "fn wip() {}").unwrap();
+        let unpushed =
+            seed_worktree_state(&f, automation(WorktreeStatus::Error, PrStatus::NoPr)).await;
+        git(
+            &unpushed,
+            &["commit", "-q", "--allow-empty", "-m", "local work"],
+        );
         f.shared.rebuild_registry().await;
 
         scheduler::cleanup::sweep(&f.shared, now).await;
@@ -5128,6 +5153,11 @@ mod tests {
         assert!(
             manual.exists(),
             "a worktree started by hand is never touched"
+        );
+        assert!(dirty.exists(), "untracked changes keep an expired worktree");
+        assert!(
+            unpushed.exists(),
+            "commits on no remote keep an expired worktree"
         );
         let reg = f.shared.registry.lock().await;
         assert!(!reg.worktrees.contains_key(&idle_no_pr));

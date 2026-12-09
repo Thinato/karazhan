@@ -326,6 +326,13 @@ all of these hold:
 - nothing has changed its status, name or PR number for more than `keep_days`
   days. PR polling doesn't count as a change.
 
+Even then, a worktree that would lose work is kept, with a warning in the
+daemon log on each sweep: one with uncommitted or untracked changes (files
+matched by `.gitignore`, like `node_modules`, don't count), or whose `HEAD` has
+commits that aren't on any remote. If git can't answer, the worktree is kept
+too. In a project with no remote at all, every commit counts as unpushed, so
+nothing is removed.
+
 Worktrees started by hand are never removed, and neither are those of an
 automation that is no longer in the config.
 
