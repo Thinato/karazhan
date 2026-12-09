@@ -319,6 +319,19 @@ The last fired time and outcome of each automation are kept in
 `$XDG_STATE_HOME/karazhan/automations.toml` (default
 `~/.local/state/karazhan/automations.toml`).
 
+#### From the command line
+
+```bash
+karazhan automations             # table: name, project, enabled, next run, last fired, last outcome
+karazhan automations run scout   # fire `scout` now; prints "scout: started"
+```
+
+Both start the daemon if it isn't running, like the TUI does. `run` ignores
+the schedule, the catch-up window and `enabled`, but still checks `when`. It
+exits non-zero when nothing started (condition not met, unknown name, or an
+error). A manual run records its outcome as `manual run: …` but leaves the
+last fired time alone, so it never takes the place of the next scheduled run.
+
 #### Keep the daemon running
 
 Automations only fire while the daemon runs. The TUI starts it on demand;

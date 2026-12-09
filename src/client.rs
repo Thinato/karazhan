@@ -139,6 +139,8 @@ pub fn supervisor_msg_to_app_event(msg: SupervisorMsg) -> AppEvent {
             worktree_path,
             message,
         },
+        // Replies only reach the connection that asked, and the TUI never asks.
+        SupervisorMsg::Automations { .. } | SupervisorMsg::AutomationRun { .. } => AppEvent::Tick,
     }
 }
 
@@ -153,73 +155,53 @@ pub fn supervisor_msg_to_app_event(msg: SupervisorMsg) -> AppEvent {
 /// handshake is retried exactly once.  A second mismatch/failure is a hard
 /// error (no infinite loop).
 pub async fn connect(event_tx: mpsc::Sender<AppEvent>) -> Result<SupervisorClient> {
-    let sock_path = ipc::resolve_socket_path();
+    let a = attach(&ipc::resolve_socket_path()).await?;
+    finish_connect(
+        event_tx,
+        a.read_half,
+        a.write_half,
+        a.supervisor_pid,
+        a.projects,
+        a.worktrees,
+    )
+    .await
+}
 
-    // First attempt: connect + handshake (auto-spawning if nothing listens).
-    match connect_once(&sock_path).await? {
-        HandshakeOutcome::Ok {
-            read_half,
-            write_half,
-            supervisor_pid,
-            projects,
-            worktrees,
-        } => {
-            finish_connect(
-                event_tx,
-                read_half,
-                write_half,
-                supervisor_pid,
-                projects,
-                worktrees,
-            )
-            .await
-        }
-        HandshakeOutcome::Mismatch => {
-            // Stale daemon (or undecodable handshake): stop it, respawn, retry once.
-            stop_running_daemon().await?;
-            daemon::spawn_supervisor()?;
-            daemon::wait_for_socket(&sock_path, std::time::Duration::from_secs(2)).await?;
-            match connect_once(&sock_path).await? {
-                HandshakeOutcome::Ok {
-                    read_half,
-                    write_half,
-                    supervisor_pid,
-                    projects,
-                    worktrees,
-                } => {
-                    finish_connect(
-                        event_tx,
-                        read_half,
-                        write_half,
-                        supervisor_pid,
-                        projects,
-                        worktrees,
-                    )
-                    .await
-                }
-                HandshakeOutcome::Mismatch => bail!(
-                    "daemon still unreachable after a restart (protocol mismatch or no handshake \
-                     reply): client speaks v{PROTOCOL_VERSION}. Stop any stale daemon (pidfile {}) \
-                     and relaunch.",
-                    ipc::pidfile_path(&sock_path).display()
-                ),
-            }
-        }
-    }
+/// A connection that passed the handshake.
+struct Attached {
+    read_half: tokio::net::unix::OwnedReadHalf,
+    write_half: tokio::net::unix::OwnedWriteHalf,
+    supervisor_pid: u32,
+    projects: Vec<ipc::ProjectInfo>,
+    worktrees: Vec<ipc::WorktreeView>,
 }
 
 /// Outcome of a single connect + handshake attempt.
 enum HandshakeOutcome {
-    Ok {
-        read_half: tokio::net::unix::OwnedReadHalf,
-        write_half: tokio::net::unix::OwnedWriteHalf,
-        supervisor_pid: u32,
-        projects: Vec<ipc::ProjectInfo>,
-        worktrees: Vec<ipc::WorktreeView>,
-    },
+    Ok(Attached),
     /// Version mismatch OR an undecodable handshake reply (treat the same):
     /// the daemon must be stopped and respawned.
     Mismatch,
+}
+
+/// Connect + handshake, auto-spawning the daemon when none listens, and
+/// restarting a stale one once (see [`connect`]).
+async fn attach(sock_path: &std::path::Path) -> Result<Attached> {
+    if let HandshakeOutcome::Ok(a) = connect_once(sock_path).await? {
+        return Ok(a);
+    }
+    stop_running_daemon().await?;
+    daemon::spawn_supervisor()?;
+    daemon::wait_for_socket(sock_path, std::time::Duration::from_secs(2)).await?;
+    match connect_once(sock_path).await? {
+        HandshakeOutcome::Ok(a) => Ok(a),
+        HandshakeOutcome::Mismatch => bail!(
+            "daemon still unreachable after a restart (protocol mismatch or no handshake \
+             reply): client speaks v{PROTOCOL_VERSION}. Stop any stale daemon (pidfile {}) \
+             and relaunch.",
+            ipc::pidfile_path(sock_path).display()
+        ),
+    }
 }
 
 /// Connect to the socket (auto-spawning the daemon when nothing is listening),
@@ -283,13 +265,13 @@ async fn connect_once(sock_path: &std::path::Path) -> Result<HandshakeOutcome> {
             supervisor_pid,
             projects,
             worktrees,
-        }) => Ok(HandshakeOutcome::Ok {
+        }) => Ok(HandshakeOutcome::Ok(Attached {
             read_half,
             write_half,
             supervisor_pid,
             projects,
             worktrees,
-        }),
+        })),
         Ok(HandshakeResp::ProtocolMismatch { supervisor }) => {
             tracing::warn!(
                 supervisor,
@@ -413,6 +395,93 @@ async fn send_once(msg: ClientMsg) -> Result<()> {
     Ok(())
 }
 
+/// `karazhan automations [run <name>]`: list the automations, or fire one
+/// now, through the daemon (started or restarted the way the TUI does).
+pub fn automations(run: Option<String>) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let msg = match run {
+            None => ClientMsg::ListAutomations,
+            Some(name) => ClientMsg::RunAutomation { name },
+        };
+        let mut a = attach(&ipc::resolve_socket_path()).await?;
+        ipc::write_frame_async(&mut a.write_half, &msg).await?;
+        loop {
+            match ipc::read_frame_async(&mut a.read_half).await? {
+                SupervisorMsg::Automations { automations } => {
+                    print!("{}", automations_table(&automations, chrono::Local::now()));
+                    return Ok(());
+                }
+                SupervisorMsg::AutomationRun {
+                    name,
+                    outcome: ipc::AutomationOutcome::Started,
+                } => {
+                    println!("{name}: started");
+                    return Ok(());
+                }
+                SupervisorMsg::AutomationRun { name, outcome } => bail!("{name}: {outcome}"),
+                _ => {}
+            }
+        }
+    })
+}
+
+/// Render `karazhan automations` output, with times in the local zone of `now`.
+fn automations_table<Tz: chrono::TimeZone>(
+    automations: &[ipc::AutomationView],
+    now: chrono::DateTime<Tz>,
+) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    if automations.is_empty() {
+        return "no automations configured ([[automations]] in the global config.toml)\n"
+            .to_string();
+    }
+    let tz = now.timezone();
+    let time = |t: Option<chrono::DateTime<chrono::FixedOffset>>| {
+        t.map_or("-".to_string(), |t| {
+            t.with_timezone(&tz).format("%a %Y-%m-%d %H:%M").to_string()
+        })
+    };
+    let mut rows = vec![[
+        "NAME".to_string(),
+        "PROJECT".to_string(),
+        "ENABLED".to_string(),
+        "NEXT RUN".to_string(),
+        "LAST FIRED".to_string(),
+        "LAST OUTCOME".to_string(),
+    ]];
+    for a in automations {
+        let outcome = match (&a.last_outcome, a.last_outcome_at) {
+            (Some(o), at) => format!("{o} ({})", time(at)),
+            (None, _) => "-".to_string(),
+        };
+        rows.push([
+            a.name.clone(),
+            a.project.clone(),
+            if a.enabled { "yes" } else { "no" }.to_string(),
+            time(a.next_run),
+            time(a.last_fired),
+            outcome,
+        ]);
+    }
+    let widths: Vec<usize> = (0..5)
+        .map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
+        .collect();
+    let mut out = String::new();
+    for row in rows {
+        for (cell, width) in row.iter().zip(&widths) {
+            out.push_str(&format!("{cell:<width$}  "));
+        }
+        out.push_str(&row[5]);
+        out.push('\n');
+    }
+    out
+}
+
 /// Cleanly stop a running supervisor daemon, if any.
 ///
 /// Reads the pidfile next to the resolved socket; if it names a live PID, sends
@@ -488,6 +557,39 @@ mod tests {
     use super::*;
     use crate::worktree::WorktreeStatus;
     use std::path::PathBuf;
+
+    #[test]
+    fn automations_table_aligns_columns() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-06-15T09:00:00+00:00").unwrap();
+        let views = [
+            ipc::AutomationView {
+                name: "scout".into(),
+                project: "core".into(),
+                enabled: true,
+                next_run: Some(at),
+                last_fired: Some(at),
+                last_outcome: Some("started".into()),
+                last_outcome_at: Some(at),
+            },
+            ipc::AutomationView {
+                name: "nightly-cleanup".into(),
+                project: "web".into(),
+                enabled: false,
+                next_run: None,
+                last_fired: None,
+                last_outcome: None,
+                last_outcome_at: None,
+            },
+        ];
+        let table = automations_table(&views, at);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("NAME             PROJECT  ENABLED  NEXT RUN"));
+        assert!(lines[1].starts_with("scout            core     yes      Mon 2026-06-15 09:00"));
+        assert!(lines[1].ends_with("started (Mon 2026-06-15 09:00)"));
+        assert!(lines[2].starts_with("nightly-cleanup  web      no       -"));
+        assert!(automations_table(&[], at).starts_with("no automations"));
+    }
 
     #[test]
     fn snapshot_maps_to_app_snapshot() {

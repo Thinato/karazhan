@@ -5,31 +5,32 @@ pub mod config;
 mod slot;
 pub mod state;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, Local};
 
 use crate::daemon::{self, Shared};
+use crate::ipc::{AutomationOutcome, AutomationView};
 use crate::prompts::store::PromptStore;
 use config::Automation;
 
 const TICK: Duration = Duration::from_secs(30);
 
-/// Start the scheduler loop for the global `[[automations]]`, if any are
-/// valid.  It exits once `shutdown_rx` turns true.
+/// Start the scheduler loop for the enabled automations on `shared`, if any.
+/// It exits once `shutdown_rx` turns true.
 pub fn spawn(shared: Arc<Shared>, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
-    let automations = config::compile(&shared.config.automations);
-    if automations.is_empty() {
+    let enabled = shared.automations.iter().filter(|a| a.enabled).count();
+    if enabled == 0 {
         return;
     }
-    let Some(state_path) = state::default_path() else {
+    let Some(state_path) = shared.automations_state.as_deref() else {
         tracing::warn!("automations: cannot resolve a state dir (HOME unset), scheduler off");
         return;
     };
     tracing::info!(
-        count = automations.len(),
+        count = enabled,
         state = %state_path.display(),
         "automations: scheduler on"
     );
@@ -38,9 +39,7 @@ pub fn spawn(shared: Arc<Shared>, mut shutdown_rx: tokio::sync::watch::Receiver<
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                _ = ticker.tick() => {
-                    tick(&shared, &automations, &state_path, Local::now()).await;
-                }
+                _ = ticker.tick() => tick(&shared, Local::now()).await,
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         tracing::info!("automations: shutdown signal received, exiting");
@@ -52,80 +51,112 @@ pub fn spawn(shared: Arc<Shared>, mut shutdown_rx: tokio::sync::watch::Receiver<
     });
 }
 
-/// Fire every automation that is due at `now`.
-pub async fn tick(
-    shared: &Arc<Shared>,
-    automations: &[Automation],
-    state_path: &Path,
-    now: DateTime<Local>,
-) {
+/// Fire every enabled automation that is due at `now`.
+pub async fn tick(shared: &Arc<Shared>, now: DateTime<Local>) {
+    let Some(state_path) = shared.automations_state.as_deref() else {
+        return;
+    };
     let state = state::load(state_path);
-    for a in automations {
-        let last_fired = state.get(&a.name).map(|e| e.last_fired);
+    for a in shared.automations.iter().filter(|a| a.enabled) {
+        let last_fired = state.get(&a.name).and_then(|e| e.last_fired);
         if let Some(slot) = slot::due(a, &now, last_fired) {
-            fire(
-                shared,
-                a,
-                slot.fixed_offset(),
-                state_path,
-                now.fixed_offset(),
-            )
-            .await;
+            let slot = Some(slot.fixed_offset());
+            fire(shared, a, state_path, slot, now.fixed_offset()).await;
         }
     }
 }
 
+/// Every automation with its next run and last recorded outcome.
+pub fn list(shared: &Shared, now: DateTime<Local>) -> Vec<AutomationView> {
+    let state = shared
+        .automations_state
+        .as_deref()
+        .map(state::load)
+        .unwrap_or_default();
+    shared
+        .automations
+        .iter()
+        .map(|a| {
+            let entry = state.get(&a.name);
+            AutomationView {
+                name: a.name.clone(),
+                project: a.project.clone(),
+                enabled: a.enabled,
+                next_run: a
+                    .enabled
+                    .then(|| slot::next_slot(a, &now))
+                    .flatten()
+                    .map(|t| t.fixed_offset()),
+                last_fired: entry.and_then(|e| e.last_fired),
+                last_outcome: entry.map(|e| e.last_outcome.clone()),
+                last_outcome_at: entry.map(|e| e.last_outcome_at),
+            }
+        })
+        .collect()
+}
+
+/// Fire the automation `name` now, ignoring its schedule (and `enabled`) but
+/// still running its `when`.
+pub async fn run_now(shared: &Arc<Shared>, name: &str, now: DateTime<Local>) -> AutomationOutcome {
+    let Some(a) = shared.automations.iter().find(|a| a.name == name) else {
+        return AutomationOutcome::Error(format!("unknown automation `{name}`"));
+    };
+    let Some(state_path) = shared.automations_state.as_deref() else {
+        return AutomationOutcome::Error("cannot resolve a state dir (HOME unset)".to_string());
+    };
+    fire(shared, a, state_path, None, now.fixed_offset()).await
+}
+
+/// Start `a`'s worktree.  `slot` is the scheduled slot being taken; `None`
+/// is a manual run, which records its outcome but keeps `last_fired`, so it
+/// never uses up the next scheduled slot.
 async fn fire(
     shared: &Arc<Shared>,
     a: &Automation,
-    slot: DateTime<FixedOffset>,
     state_path: &Path,
+    slot: Option<DateTime<FixedOffset>>,
     now: DateTime<FixedOffset>,
-) {
-    let root = {
-        let projects = shared.projects.lock().await;
-        projects
-            .iter()
-            .find(|p| p.name == a.project)
-            .map(|p| p.root.clone())
-    };
-    let Some(root) = root else {
-        let why = format!("unknown project `{}`", a.project);
-        return fail(shared, a, slot, state_path, now, why);
+) -> AutomationOutcome {
+    let save = |outcome: &AutomationOutcome| {
+        let text = match slot {
+            Some(_) => outcome.to_string(),
+            None => format!("manual run: {outcome}"),
+        };
+        state::record(state_path, &a.name, slot, &text, now)
     };
 
-    let store = PromptStore::new(root.join(".karazhan").join("prompts"));
-    let path = store.path_for(&a.prompt);
-    let prompt = std::fs::read_to_string(&path)
-        .map_err(anyhow::Error::from)
-        .and_then(|text| PromptStore::parse(&text));
-    let body = match prompt {
-        Ok(p) => p.body,
-        Err(e) => {
-            let why = format!("cannot load prompt {}: {e}", path.display());
-            return fail(shared, a, slot, state_path, now, why);
+    let (root, body) = match resolve(shared, a).await {
+        Ok(found) => found,
+        Err(why) => {
+            shared.error(None, format!("automation `{}`: {why}", a.name));
+            let outcome = AutomationOutcome::Error(why);
+            if let Err(e) = save(&outcome) {
+                tracing::warn!("automations: cannot save state for `{}`: {e:#}", a.name);
+            }
+            return outcome;
         }
     };
 
     if let Some(command) = &a.when {
         if let Err(e) = daemon::run_shell(command, &root, a.when_timeout, &[]).await {
             tracing::info!(automation = %a.name, "automations: condition not met ({e})");
-            return;
+            let outcome = AutomationOutcome::ConditionNotMet(e.to_string());
+            if slot.is_none() {
+                if let Err(e) = save(&outcome) {
+                    tracing::warn!("automations: cannot save state for `{}`: {e:#}", a.name);
+                }
+            }
+            return outcome;
         }
     }
 
     // Recorded before the worktree starts: a crash mid-start must not re-fire the slot.
-    if let Err(e) = state::record(state_path, &a.name, slot, "started", now) {
-        shared.error(
-            None,
-            format!(
-                "automation `{}`: not started, cannot save state: {e:#}",
-                a.name
-            ),
-        );
-        return;
+    if let Err(e) = save(&AutomationOutcome::Started) {
+        let why = format!("not started, cannot save state: {e:#}");
+        shared.error(None, format!("automation `{}`: {why}", a.name));
+        return AutomationOutcome::Error(why);
     }
-    tracing::info!(automation = %a.name, %slot, "automations: starting worktree");
+    tracing::info!(automation = %a.name, ?slot, "automations: starting worktree");
     daemon::new_worktree(
         shared,
         a.project.clone(),
@@ -133,18 +164,23 @@ async fn fire(
         Some(body),
     )
     .await;
+    AutomationOutcome::Started
 }
 
-fn fail(
-    shared: &Shared,
-    a: &Automation,
-    slot: DateTime<FixedOffset>,
-    state_path: &Path,
-    now: DateTime<FixedOffset>,
-    why: String,
-) {
-    shared.error(None, format!("automation `{}`: {why}", a.name));
-    if let Err(e) = state::record(state_path, &a.name, slot, &format!("error: {why}"), now) {
-        tracing::warn!("automations: cannot save state for `{}`: {e:#}", a.name);
-    }
+/// The project root and prompt body for `a`.
+async fn resolve(shared: &Shared, a: &Automation) -> Result<(PathBuf, String), String> {
+    let root = {
+        let projects = shared.projects.lock().await;
+        projects
+            .iter()
+            .find(|p| p.name == a.project)
+            .map(|p| p.root.clone())
+    };
+    let root = root.ok_or_else(|| format!("unknown project `{}`", a.project))?;
+    let path = PromptStore::new(root.join(".karazhan").join("prompts")).path_for(&a.prompt);
+    let prompt = std::fs::read_to_string(&path)
+        .map_err(anyhow::Error::from)
+        .and_then(|text| PromptStore::parse(&text))
+        .map_err(|e| format!("cannot load prompt {}: {e}", path.display()))?;
+    Ok((root, prompt.body))
 }

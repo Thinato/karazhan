@@ -18,7 +18,7 @@ use anyhow::{bail, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Utc};
 
 use crate::worktree::model::{PrStatus, Worktree, WorktreeStatus};
 
@@ -35,6 +35,7 @@ use crate::worktree::model::{PrStatus, Worktree, WorktreeStatus};
 ///   - [`HandshakeReq`]
 ///   - [`HandshakeResp`]
 ///   - [`BuiltinKind`]
+///   - [`AutomationView`] / [`AutomationOutcome`]
 ///   - [`WorktreeStatus`] serialization (defined in `worktree::model`)
 ///   - the framing (length prefix / bincode config in this module)
 ///
@@ -52,7 +53,7 @@ use crate::worktree::model::{PrStatus, Worktree, WorktreeStatus};
 /// the handshake request and a `ProtocolMismatch` reply even when every other
 /// wire-format item has changed. Do NOT reorder these two; only append new
 /// variants after `ProtocolMismatch`.
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 
 /// Maximum frame body size accepted by `read_frame_async` (64 MiB).
 const MAX_FRAME_LEN: u32 = 64 * 1024 * 1024;
@@ -153,6 +154,39 @@ pub enum BuiltinKind {
     CheckCi,
 }
 
+// ── Automations ──────────────────────────────────────────────────────────────
+
+/// One `[[automations]]` entry as listed by `karazhan automations`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AutomationView {
+    pub name: String,
+    pub project: String,
+    pub enabled: bool,
+    /// Next scheduled local time after now; `None` when disabled.
+    pub next_run: Option<DateTime<FixedOffset>>,
+    pub last_fired: Option<DateTime<FixedOffset>>,
+    pub last_outcome: Option<String>,
+    pub last_outcome_at: Option<DateTime<FixedOffset>>,
+}
+
+/// Result of trying to fire an automation.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum AutomationOutcome {
+    Started,
+    ConditionNotMet(String),
+    Error(String),
+}
+
+impl std::fmt::Display for AutomationOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Started => write!(f, "started"),
+            Self::ConditionNotMet(why) => write!(f, "condition not met: {why}"),
+            Self::Error(why) => write!(f, "error: {why}"),
+        }
+    }
+}
+
 // ── Handshake ─────────────────────────────────────────────────────────────────
 
 /// FROZEN: fixed-size 2×u32 record. Do NOT add, remove, reorder, or retype
@@ -247,6 +281,15 @@ pub enum ClientMsg {
         worktree_path: PathBuf,
         slot: u8,
         event: AgentEvent,
+    },
+    /// List the configured automations; replied to this connection only with
+    /// [`SupervisorMsg::Automations`].
+    ListAutomations,
+    /// Fire an automation now, ignoring its schedule but still running its
+    /// `when`; replied to this connection only with
+    /// [`SupervisorMsg::AutomationRun`].
+    RunAutomation {
+        name: String,
     },
 }
 
@@ -377,6 +420,13 @@ pub enum SupervisorMsg {
     TermError {
         worktree_path: PathBuf,
         message: String,
+    },
+    /// Per-connection reply to [`ClientMsg::ListAutomations`].
+    Automations { automations: Vec<AutomationView> },
+    /// Per-connection reply to [`ClientMsg::RunAutomation`].
+    AutomationRun {
+        name: String,
+        outcome: AutomationOutcome,
     },
 }
 
@@ -705,8 +755,32 @@ mod tests {
     // ── Protocol version + frozen wire format ─────────────────────────────────
 
     #[test]
-    fn protocol_version_is_nineteen() {
-        assert_eq!(PROTOCOL_VERSION, 19);
+    fn protocol_version_is_twenty() {
+        assert_eq!(PROTOCOL_VERSION, 20);
+    }
+
+    #[test]
+    fn automation_messages_round_trip() {
+        rt(&ClientMsg::ListAutomations);
+        rt(&ClientMsg::RunAutomation {
+            name: "scout".into(),
+        });
+        let at = DateTime::parse_from_rfc3339("2026-06-15T09:00:00-03:00").unwrap();
+        rt(&SupervisorMsg::Automations {
+            automations: vec![AutomationView {
+                name: "scout".into(),
+                project: "core".into(),
+                enabled: true,
+                next_run: Some(at),
+                last_fired: None,
+                last_outcome: Some("started".into()),
+                last_outcome_at: Some(at),
+            }],
+        });
+        rt(&SupervisorMsg::AutomationRun {
+            name: "scout".into(),
+            outcome: AutomationOutcome::ConditionNotMet("exit 1".into()),
+        });
     }
 
     #[test]
