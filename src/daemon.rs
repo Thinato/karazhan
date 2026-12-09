@@ -4925,10 +4925,21 @@ mod tests {
     #[tokio::test]
     async fn run_automation_failing_when_replies_condition_not_met() {
         let f = scheduler_fixture("proj", Some("false")).await;
-        let outcome = scheduler::run_now(&f.shared, "scout", local_at(9, 5)).await;
+        let reply = ask_automations(
+            &f.shared,
+            ClientMsg::RunAutomation {
+                name: "scout".to_string(),
+            },
+        )
+        .await;
         assert_eq!(
-            outcome,
-            AutomationOutcome::ConditionNotMet("`when` exited with status 1".to_string())
+            reply,
+            SupervisorMsg::AutomationRun {
+                name: "scout".to_string(),
+                outcome: AutomationOutcome::ConditionNotMet(
+                    "`when` exited with status 1".to_string()
+                ),
+            }
         );
         assert_eq!(scheduled_worktrees(&f.shared).await, 0);
         let state = scheduler::state::load(&f.state_path);
@@ -4936,6 +4947,24 @@ mod tests {
             .last_outcome
             .starts_with("manual run: condition not met"));
         assert_eq!(state["scout"].last_fired, None);
+    }
+
+    #[tokio::test]
+    async fn list_shows_a_due_slot_waiting_on_when_as_next_run() {
+        let f = scheduler_fixture("proj", Some("false")).await;
+        scheduler::tick(&f.shared, local_at(9, 5)).await;
+        let view = &scheduler::list(&f.shared, local_at(9, 5))[0];
+        assert_eq!(
+            view.next_run,
+            Some(local_at(9, 0).fixed_offset()),
+            "09:00 can still fire while inside catch-up"
+        );
+        let later = &scheduler::list(&f.shared, local_at(11, 1))[0];
+        assert_eq!(
+            later.next_run.map(|t| t.naive_local()),
+            Some(local_at(9, 0).naive_local() + chrono::Days::new(1)),
+            "once catch-up is over the next run is tomorrow's"
+        );
     }
 
     #[tokio::test]

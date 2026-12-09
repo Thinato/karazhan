@@ -78,16 +78,17 @@ pub fn list(shared: &Shared, now: DateTime<Local>) -> Vec<AutomationView> {
         .iter()
         .map(|a| {
             let entry = state.get(&a.name);
+            let last_fired = entry.and_then(|e| e.last_fired);
+            let next_run = a
+                .enabled
+                .then(|| slot::due(a, &now, last_fired).or_else(|| slot::next_slot(a, &now)))
+                .flatten();
             AutomationView {
                 name: a.name.clone(),
                 project: a.project.clone(),
                 enabled: a.enabled,
-                next_run: a
-                    .enabled
-                    .then(|| slot::next_slot(a, &now))
-                    .flatten()
-                    .map(|t| t.fixed_offset()),
-                last_fired: entry.and_then(|e| e.last_fired),
+                next_run: next_run.map(|t| t.fixed_offset()),
+                last_fired,
                 last_outcome: entry.map(|e| e.last_outcome.clone()),
                 last_outcome_at: entry.map(|e| e.last_outcome_at),
             }

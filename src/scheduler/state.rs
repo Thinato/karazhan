@@ -140,6 +140,31 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_manual_records_never_restore_a_stale_last_fired() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("automations.toml");
+        let slot = |i: i64| at(0) + chrono::TimeDelta::minutes(i);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..500 {
+                    record(&path, "scout", None, "manual run: started", at(0)).unwrap();
+                    std::thread::yield_now();
+                }
+            });
+            for i in 1..=500 {
+                record(&path, "scout", Some(slot(i)), "started", at(0)).unwrap();
+                assert_eq!(
+                    load(&path).get("scout").and_then(|e| e.last_fired),
+                    Some(slot(i)),
+                    "a manual record wrote back an older last_fired"
+                );
+                std::thread::yield_now();
+            }
+        });
+        assert_eq!(load(&path)["scout"].last_fired, Some(slot(500)));
+    }
+
+    #[test]
     fn malformed_state_reads_as_empty() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("automations.toml");

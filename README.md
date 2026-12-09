@@ -326,7 +326,9 @@ karazhan automations             # table: name, project, enabled, next run, last
 karazhan automations run scout   # fire `scout` now; prints "scout: started"
 ```
 
-Both start the daemon if it isn't running, like the TUI does. `run` ignores
+NEXT RUN is the next scheduled time, or a past one that can still fire (inside
+its catch-up window and waiting on `when`). Both commands start the daemon if
+it isn't running, like the TUI does. `run` ignores
 the schedule, the catch-up window and `enabled`, but still checks `when`. It
 exits non-zero when nothing started (condition not met, unknown name, or an
 error). A manual run records its outcome as `manual run: …` but leaves the
