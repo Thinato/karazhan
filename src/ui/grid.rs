@@ -222,7 +222,7 @@ impl GridView {
         let dir_suffix: String = wt
             .path
             .file_name()
-            .map(|n| n.to_string_lossy().chars().take(8).collect())
+            .map(|n| short_id(&n.to_string_lossy()))
             .unwrap_or_default();
         let name_core = if dir_suffix.is_empty() {
             wt.name.clone()
@@ -648,6 +648,19 @@ fn pr_status_label(pr: &PrStatus) -> &'static str {
 }
 
 /// Truncate a string to at most `max` characters, appending `…` if truncated.
+/// The first 8 characters of the uuid a worktree folder ends with (`<uuid>`,
+/// `kara-<uuid>`, `auto-<name>-<uuid>`), so the prefix doesn't crowd it out;
+/// other folders give their own first 8.
+fn short_id(folder: &str) -> String {
+    let id = folder
+        .len()
+        .checked_sub(36)
+        .and_then(|start| folder.get(start..))
+        .filter(|tail| uuid::Uuid::parse_str(tail).is_ok())
+        .unwrap_or(folder);
+    id.chars().take(8).collect()
+}
+
 fn truncate(s: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
@@ -724,6 +737,70 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(marked.len(), 1, "only the rung card is marked");
         assert!(marked[0].0 < CELL_W, "the marker is on the first card");
+    }
+
+    #[test]
+    fn short_id_skips_folder_prefixes() {
+        let uuid = "1a2b3c4d-0000-4000-8000-000000000000";
+        assert_eq!(short_id(uuid), "1a2b3c4d");
+        assert_eq!(short_id(&format!("kara-{uuid}")), "1a2b3c4d");
+        assert_eq!(short_id(&format!("auto-nightly-scout-{uuid}")), "1a2b3c4d");
+        assert_eq!(short_id("my-repo"), "my-repo");
+        assert_eq!(short_id("karazhan-checkout"), "karazhan");
+    }
+
+    /// The grid as the daemon orders a project: root, then a worktree made by
+    /// hand, then one an automation started (named `<Ddd HH:MM> <automation>`,
+    /// time first so it survives truncation).
+    #[test]
+    fn grid_renders_root_manual_then_automation_worktrees() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let at = |name: &str, folder: &str| WorktreeView {
+            path: PathBuf::from(format!("/wt/core/{folder}")),
+            ..wv("core", name)
+        };
+        let wts = vec![
+            at("Unnamed", "core"),
+            at("Unnamed", "kara-5e6f7a8b-0000-4000-8000-000000000000"),
+            at(
+                "Mon 09:00 brick-scout",
+                "auto-brick-scout-1a2b3c4d-0000-4000-8000-000000000000",
+            ),
+        ];
+        let mut terminal = Terminal::new(TestBackend::new(CELL_W * 3, 6)).unwrap();
+        terminal
+            .draw(|frame| {
+                let mut grid = GridView::new();
+                grid.selected = usize::MAX;
+                grid.render(
+                    frame,
+                    frame.area(),
+                    &names(&["core"]),
+                    &wts,
+                    0,
+                    &HashSet::new(),
+                )
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let lines: Vec<String> = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect();
+        let names_row = &lines[2];
+        let root = names_row.find("Unnamed core").expect("root card");
+        let manual = names_row
+            .find("Unnamed 5e6f7a8b")
+            .expect("manual card, uuid suffix");
+        let auto = names_row
+            .find("Mon 09:00 brick-s…")
+            .expect("automation card: run time first, long name truncated");
+        assert!(root < manual && manual < auto, "{names_row}");
     }
 
     #[test]

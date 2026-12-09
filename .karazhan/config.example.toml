@@ -22,16 +22,18 @@
 # worktrees_dir  (top-level, optional)
 # ----------------------------------------------------------------------------
 # Base directory for worktrees created via the "new worktree" modal (key `n`).
-# Each new worktree is placed at <base>/<owner>/<project>/<uuid>/, where
-# <owner> is parsed from remote.origin.url (falls back to "local") and
-# <project> is the registry name of this repo.
+# Each new worktree is placed at <base>/<owner>/<project>/<folder>/, where
+# <owner> is parsed from remote.origin.url (falls back to "local"),
+# <project> is the registry name of this repo, and <folder> is kara-<uuid>
+# (made from the TUI) or auto-<automation>-<uuid> (started by an automation).
+# Worktrees made before these prefixes keep their bare <uuid> folders.
 #
-# - unset (default): $XDG_DATA_HOME/karazhan/worktrees/<owner>/<project>/<uuid>/
+# - unset (default): $XDG_DATA_HOME/karazhan/worktrees/<owner>/<project>/<folder>/
 #                    (fallback: ~/.local/share/karazhan/worktrees/...)
 # - relative path:   resolved against the repo root.
 # - absolute path:   used as-is.
 #
-# An explicit worktrees_dir is still namespaced by <owner>/<project>/<uuid>
+# An explicit worktrees_dir is still namespaced by <owner>/<project>/<folder>
 # underneath — the layout is consistent either way.
 #
 # worktrees_dir = "/some/path/outside/the/repo"

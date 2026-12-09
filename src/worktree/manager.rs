@@ -216,6 +216,7 @@ impl WorktreeManager {
                 wt.pr_title = persisted.pr_title.clone();
                 wt.unresolved_comments = persisted.unresolved_comments;
                 wt.session_id = persisted.session_id.clone();
+                wt.automation = persisted.automation.clone();
                 wt.created_at = persisted.created_at;
                 wt.updated_at = persisted.updated_at;
             }
