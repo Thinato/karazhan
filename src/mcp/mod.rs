@@ -1,3 +1,4 @@
+mod automations;
 mod resolve;
 mod socket;
 mod tools;
@@ -22,6 +23,7 @@ pub fn run() -> Result<()> {
     let mut ctx = Ctx {
         daemon: Box::new(socket::Socket::new(crate::ipc::resolve_socket_path())?),
         self_path,
+        rules: crate::scheduler::config::compile(&crate::config::Config::load().automations),
     };
     serve(std::io::stdin().lock(), std::io::stdout().lock(), &mut ctx)
 }
@@ -175,6 +177,20 @@ mod tests {
         fn sessions(&mut self) -> Result<std::collections::HashMap<PathBuf, Vec<u8>>> {
             Ok(self.sessions.clone())
         }
+        fn send_prompt(&mut self, path: &Path, prompt: &str) -> Result<String> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push(format!("prompt {} {prompt}", path.display()));
+            Ok("sent".into())
+        }
+        fn automations(&mut self) -> Result<Vec<crate::ipc::AutomationView>> {
+            Ok(Vec::new())
+        }
+        fn run_automation(&mut self, name: &str) -> Result<crate::ipc::AutomationOutcome> {
+            self.sent.lock().unwrap().push(format!("run {name}"));
+            Ok(crate::ipc::AutomationOutcome::Started)
+        }
     }
 
     fn ctx(self_path: Option<&str>) -> (Ctx, Arc<Mutex<Vec<String>>>) {
@@ -202,6 +218,7 @@ mod tests {
         let ctx = Ctx {
             daemon: Box::new(fake),
             self_path: self_path.map(PathBuf::from),
+            rules: Vec::new(),
         };
         (ctx, sent)
     }
@@ -305,6 +322,104 @@ mod tests {
         assert!(sent.lock().unwrap().is_empty());
     }
 
+    fn tool(ctx: &mut Ctx, name: &str, args: Value) -> (bool, String) {
+        let r = call(
+            ctx,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}),
+        );
+        let text = r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        (r["result"]["isError"] == true, text)
+    }
+
+    #[test]
+    fn send_prompt_refuses_self_running_and_empty_prompts() {
+        let me = "/wt/core/kara-1a2b3c4d-0000-4000-8000-000000000000";
+        let (mut c, sent) = ctx(Some(me));
+        let (err, text) = tool(
+            &mut c,
+            "send_prompt",
+            json!({"worktree":"self","prompt":"hi"}),
+        );
+        assert!(err && text.contains("own worktree"), "{text}");
+        let (err, text) = tool(
+            &mut c,
+            "send_prompt",
+            json!({"worktree":"core","prompt":"  "}),
+        );
+        assert!(err && text.contains("`prompt` is required"), "{text}");
+        let (err, text) = tool(&mut c, "send_prompt", json!({"worktree":"core"}));
+        assert!(err && text.contains("`prompt` is required"), "{text}");
+
+        let mut running = view("/wt/core/busy", "core", "Busy");
+        running.status = crate::worktree::WorktreeStatus::Running;
+        let fake = Fake {
+            worktrees: vec![running, view("/wt/core/free", "core", "Free")],
+            ..Fake::default()
+        };
+        let sent2 = Arc::clone(&fake.sent);
+        let mut c2 = Ctx {
+            daemon: Box::new(fake),
+            self_path: None,
+            rules: Vec::new(),
+        };
+        let (err, text) = tool(
+            &mut c2,
+            "send_prompt",
+            json!({"worktree":"Busy","prompt":"hi"}),
+        );
+        assert!(err && text.contains("running a turn"), "{text}");
+        let (err, _) = tool(
+            &mut c2,
+            "send_prompt",
+            json!({"worktree":"Free","prompt":"hi"}),
+        );
+        assert!(!err);
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(*sent2.lock().unwrap(), ["prompt /wt/core/free hi"]);
+    }
+
+    #[test]
+    fn list_prompts_reads_each_project_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let prompts = dir.path().join("core/.karazhan/prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::write(
+            prompts.join("fix-ci.md"),
+            "+++\ntitle = \"Fix CI\"\n+++\n\nFix it.\n",
+        )
+        .unwrap();
+        let fake = Fake {
+            projects: vec![
+                ProjectInfo {
+                    name: "core".into(),
+                    path: dir.path().join("core"),
+                },
+                ProjectInfo {
+                    name: "web".into(),
+                    path: dir.path().join("web"),
+                },
+            ],
+            ..Fake::default()
+        };
+        let mut c = Ctx {
+            daemon: Box::new(fake),
+            self_path: None,
+            rules: Vec::new(),
+        };
+        let (err, text) = tool(&mut c, "list_prompts", json!({}));
+        assert!(!err);
+        assert_eq!(text, "core (1 prompts)\n- fix-ci: Fix CI\nweb (0 prompts)");
+        let (err, text) = tool(&mut c, "list_prompts", json!({"project":"nope"}));
+        assert!(err && text.contains("unknown project"), "{text}");
+        let (err, text) = tool(&mut c, "run_automation", json!({"name": 3}));
+        assert!(err && text.contains("must be a string"), "{text}");
+        let (err, text) = tool(&mut c, "run_automation", json!({"name": "scout"}));
+        assert!(!err && text.contains("scout: started"), "{text}");
+    }
+
     #[test]
     fn serves_a_session_over_stdio() {
         let me = "/wt/core/kara-1a2b3c4d-0000-4000-8000-000000000000";
@@ -342,7 +457,7 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 11);
         assert!(
             text(2).contains("Fix login") && text(2).contains("kara-1a2b3c4d"),
             "{}",

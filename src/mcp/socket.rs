@@ -9,8 +9,8 @@ use tokio::net::UnixStream;
 
 use super::tools::Daemon;
 use crate::ipc::{
-    self, ClientMsg, HandshakeReq, HandshakeResp, ProjectInfo, SupervisorMsg, WorktreeView,
-    PROTOCOL_VERSION,
+    self, AutomationOutcome, AutomationView, ClientMsg, HandshakeReq, HandshakeResp, ProjectInfo,
+    SupervisorMsg, WorktreeView, PROTOCOL_VERSION,
 };
 use crate::worktree::WorktreeStatus;
 
@@ -194,6 +194,63 @@ impl Daemon for Socket {
         )?;
         done.ok_or_else(|| anyhow!("the daemon did not list its terminal sessions within 10s"))?;
         Ok(sessions)
+    }
+
+    fn send_prompt(&mut self, path: &Path, prompt: &str) -> Result<String> {
+        let running = self.request(
+            ClientMsg::RunPrompt {
+                worktree_path: path.to_path_buf(),
+                prompt: prompt.to_string(),
+            },
+            Duration::from_secs(5),
+            |_, m| match m {
+                SupervisorMsg::StatusChanged {
+                    worktree_path,
+                    status: WorktreeStatus::Running,
+                    ..
+                } if worktree_path == path => Some(Ok(())),
+                SupervisorMsg::Error {
+                    worktree_path: Some(p),
+                    message,
+                } if p == path => Some(Err(anyhow!("the daemon reported: {message}"))),
+                _ => None,
+            },
+        )?;
+        Ok(match running {
+            Some(()) => format!("sent; the agent in {} is running", path.display()),
+            None => format!(
+                "sent to {}, but it did not report a running turn within 5s; check get_worktree",
+                path.display()
+            ),
+        })
+    }
+
+    fn automations(&mut self) -> Result<Vec<AutomationView>> {
+        let list = self.request(
+            ClientMsg::ListAutomations,
+            Duration::from_secs(10),
+            |_, m| match m {
+                SupervisorMsg::Automations { automations } => Some(Ok(automations.clone())),
+                _ => None,
+            },
+        )?;
+        list.ok_or_else(|| anyhow!("the daemon did not list its automations within 10s"))
+    }
+
+    fn run_automation(&mut self, name: &str) -> Result<AutomationOutcome> {
+        let outcome = self.request(
+            ClientMsg::RunAutomation {
+                name: name.to_string(),
+            },
+            Duration::from_secs(300),
+            |_, m| match m {
+                SupervisorMsg::AutomationRun { name: n, outcome } if n == name => {
+                    Some(Ok(outcome.clone()))
+                }
+                _ => None,
+            },
+        )?;
+        outcome.ok_or_else(|| anyhow!("the daemon did not report the run within 300s"))
     }
 
     fn remove(&mut self, path: &Path) -> Result<String> {

@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 
 use super::resolve::{folder, resolve};
-use crate::ipc::{ProjectInfo, WorktreeView};
+use crate::ipc::{AutomationOutcome, AutomationView, ProjectInfo, WorktreeView};
 use crate::worktree::model::PrStatus;
 use crate::worktree::WorktreeStatus;
 
@@ -20,22 +20,26 @@ pub trait Daemon {
     ) -> anyhow::Result<WorktreeView>;
     fn remove(&mut self, path: &Path) -> anyhow::Result<String>;
     fn sessions(&mut self) -> anyhow::Result<HashMap<PathBuf, Vec<u8>>>;
+    fn send_prompt(&mut self, path: &Path, prompt: &str) -> anyhow::Result<String>;
+    fn automations(&mut self) -> anyhow::Result<Vec<AutomationView>>;
+    fn run_automation(&mut self, name: &str) -> anyhow::Result<AutomationOutcome>;
 }
 
 pub struct Ctx {
     pub daemon: Box<dyn Daemon>,
     pub self_path: Option<PathBuf>,
+    pub rules: Vec<crate::scheduler::config::Automation>,
 }
 
-type Args = Map<String, Value>;
+pub(super) type Args = Map<String, Value>;
 type Handler = fn(&mut Ctx, &Args) -> Result<String, String>;
 
 pub struct Tool {
     pub name: &'static str,
-    description: &'static str,
-    schema: Value,
-    read_only: bool,
-    destructive: bool,
+    pub(super) description: &'static str,
+    pub(super) schema: Value,
+    pub(super) read_only: bool,
+    pub(super) destructive: bool,
     pub call: Handler,
 }
 
@@ -54,7 +58,7 @@ impl Tool {
     }
 }
 
-fn schema(props: Value, required: &[&str]) -> Value {
+pub(super) fn schema(props: Value, required: &[&str]) -> Value {
     json!({
         "type": "object",
         "properties": props,
@@ -63,11 +67,11 @@ fn schema(props: Value, required: &[&str]) -> Value {
     })
 }
 
-const WORKTREE_ARG: &str = "Worktree: full path, folder name, short id (first 8 chars of its uuid), exact name, or \"self\" (the calling session's worktree).";
+pub(super) const WORKTREE_ARG: &str = "Worktree: full path, folder name, short id (first 8 chars of its uuid), exact name, or \"self\" (the calling session's worktree).";
 
 pub fn tools() -> Vec<Tool> {
     let worktree = json!({ "type": "string", "description": WORKTREE_ARG });
-    vec![
+    let mut tools = vec![
         Tool {
             name: "list_projects",
             description: "List the projects karazhan manages, with path and worktree count.",
@@ -140,10 +144,12 @@ pub fn tools() -> Vec<Tool> {
             destructive: true,
             call: remove_worktree,
         },
-    ]
+    ];
+    tools.extend(super::automations::tools());
+    tools
 }
 
-fn str_arg<'a>(args: &'a Args, key: &str) -> Result<Option<&'a str>, String> {
+pub(super) fn str_arg<'a>(args: &'a Args, key: &str) -> Result<Option<&'a str>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s)),
@@ -151,7 +157,7 @@ fn str_arg<'a>(args: &'a Args, key: &str) -> Result<Option<&'a str>, String> {
     }
 }
 
-fn state(ctx: &mut Ctx) -> Result<(Vec<ProjectInfo>, Vec<WorktreeView>), String> {
+pub(super) fn state(ctx: &mut Ctx) -> Result<(Vec<ProjectInfo>, Vec<WorktreeView>), String> {
     ctx.daemon.state().map_err(|e| e.to_string())
 }
 
