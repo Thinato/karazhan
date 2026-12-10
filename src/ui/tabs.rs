@@ -57,6 +57,13 @@ impl Tab {
         }
     }
 
+    pub fn has_terminal(self) -> bool {
+        matches!(
+            self,
+            Tab::Worktrees | Tab::Running | Tab::NeedsYou | Tab::CiFailing
+        )
+    }
+
     fn count_color(self) -> Color {
         match self {
             Tab::Running => Color::Yellow,
@@ -100,11 +107,21 @@ pub fn hints(tab: Tab, term: bool, prefix: &str) -> Vec<(String, &'static str)> 
             ("⇥", "tabs"),
             ("?", "help"),
         ],
-        Tab::NeedsYou | Tab::Automations => &[("⇥", "tabs"), ("?", "help"), ("q", "quit")],
+        Tab::NeedsYou => &[
+            ("j/k", "move"),
+            ("⏎", "attach"),
+            ("p", "comments"),
+            ("i", "fix CI"),
+            ("o", "open PR"),
+            ("x", "dismiss"),
+            ("⇥", "tabs"),
+            ("?", "help"),
+        ],
+        Tab::Automations => &[("⇥", "tabs"), ("?", "help"), ("q", "quit")],
     };
     let mut hints: Vec<(String, &'static str)> =
         pairs.iter().map(|(k, d)| (k.to_string(), *d)).collect();
-    if tab.filter().is_some() {
+    if tab.has_terminal() {
         hints.push((prefix.to_string(), "prefix"));
     }
     hints
@@ -215,7 +232,12 @@ mod tests {
         assert!(keys(Tab::Running, false).contains(&"^a prefix".to_string()));
         assert!(keys(Tab::Library, false).contains(&"/ filter".to_string()));
         assert!(!keys(Tab::Library, false).contains(&"z fold".to_string()));
-        assert_eq!(keys(Tab::NeedsYou, false), ["⇥ tabs", "? help", "q quit"]);
+        assert_eq!(
+            keys(Tab::Automations, false),
+            ["⇥ tabs", "? help", "q quit"]
+        );
+        assert!(keys(Tab::NeedsYou, false).contains(&"x dismiss".to_string()));
+        assert!(keys(Tab::NeedsYou, false).contains(&"^a prefix".to_string()));
         assert_eq!(keys(Tab::Library, true)[0], "^a h list");
     }
 

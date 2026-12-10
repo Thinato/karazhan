@@ -50,7 +50,8 @@ The top bar is a row of tabs, each with a live count: **Worktrees · Running · 
 
 - **Worktrees** — the worktree list (70 columns wide by default) beside the selected worktree's terminal. Navigate with `j`/`k`, fire commands at the selection, watch status change live. `z` folds or unfolds the selected project (a folded project is one `▸ name … n` line).
 - **Running** / **CI failing** — the same list, showing only worktrees whose agent is running, or whose CI is failing.
-- **Needs you** / **Automations** — not built yet.
+- **Needs you** — what is waiting on you, in three groups: **Review** (the agent or an automation finished, or the PR has unresolved comments), **CI failing**, and **Waiting for input** (a terminal rang the bell). Each row says why, newest first; a worktree whose agent is running is left out. `⏎` attaches its terminal, `p` / `i` / `o` address comments / fix CI / open the PR, and `x` dismisses the item until that worktree changes.
+- **Automations** — not built yet.
 - **Library** — browse and manage your prompts, with a preview of the selected prompt file on the right. Hit `Enter` on a prompt to spawn a worktree that runs it.
 
 The footer shows the mode (`NAV` for the list, `TERM` for the terminal), the current tab's key hints and status messages. Each worktree is one row:
@@ -99,13 +100,14 @@ Press `?` any time for the in-app keybinding overlay, or `Ctrl-p` for the comman
 | `e` | Edit selected prompt in `$EDITOR` |
 | `r` | Reload prompts from disk (pick up new ones) |
 
-**Worktrees, Running and CI failing tabs**
+**Worktrees, Running, Needs you and CI failing tabs**
 
 | Key | Action |
 |---|---|
 | `j` / `k` | Move selection down / up (arrows work too) |
 | `g` / `G` | Jump to first / last worktree |
 | `z` | Fold / unfold the selected project |
+| `x` | Dismiss the selected Needs you item until its worktree changes |
 | `<n>G` | Jump to worktree at index `n` (e.g. `3G`) |
 | `c` | Run a custom free-text prompt on the selection |
 | `p` | Address all open PR review comments |

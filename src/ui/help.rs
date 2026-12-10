@@ -93,7 +93,7 @@ fn help_lines(prefix: &str) -> Vec<Line<'static>> {
         Line::from(""),
         // ── Grid view ───────────────────────────────────────────────────────
         Line::from(Span::styled(
-            "Worktrees / Running / CI failing tabs",
+            "Worktrees / Running / Needs you / CI failing tabs",
             header,
         )),
         Line::from(""),
@@ -102,6 +102,12 @@ fn help_lines(prefix: &str) -> Vec<Line<'static>> {
         kv("g       ", "jump to first worktree", key, desc),
         kv("G       ", "jump to last worktree", key, desc),
         kv("z       ", "fold / unfold the selected project", key, desc),
+        kv(
+            "x       ",
+            "dismiss a Needs you item until it changes",
+            key,
+            desc,
+        ),
         kv(
             "<n>G    ",
             "jump to worktree at index n (e.g. 3G)",

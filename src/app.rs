@@ -27,6 +27,7 @@ use crate::ipc::{AutomationView, BuiltinKind, ClientMsg, ProjectInfo, TermCmd, W
 use crate::ui::grid::{self, GridView, ListRow};
 use crate::ui::keymap::{clamp_selection, Motion};
 use crate::ui::library::{LibraryMode, LibraryView, SelectedPrompt};
+use crate::ui::needs_you;
 use crate::ui::tabs::{self, Tab, TabCounts};
 use crate::ui::terminal::{grid_areas, key_to_bytes};
 use crate::worktree::WorktreeStatus;
@@ -268,6 +269,7 @@ pub struct App {
     repos: HashMap<PathBuf, Option<String>>,
     automations: Vec<AutomationView>,
     automations_polled: Option<Instant>,
+    dismissed: needs_you::Dismissed,
     /// Which Grid-view side receives keys.
     focus: Focus,
     /// The prefix key was pressed and the next key is a pane command.
@@ -327,6 +329,7 @@ impl App {
             repos: HashMap::new(),
             automations: Vec::new(),
             automations_polled: None,
+            dismissed: needs_you::Dismissed::new(),
             focus: Focus::Nav,
             prefix_pending: false,
             prefix,
@@ -401,6 +404,7 @@ impl App {
 
     fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        needs_you::prune(&mut self.dismissed, &self.worktrees, &self.attention);
         let [top, main, bar] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(0),
@@ -416,15 +420,14 @@ impl App {
                 let preview = areas.detail.map_or(areas.pane, |d| d.union(areas.pane));
                 self.library.render_tab(frame, areas.list, preview);
             }
-            Tab::NeedsYou | Tab::Automations => {
-                let issue = if self.tab == Tab::NeedsYou { 37 } else { 38 };
+            Tab::Automations => {
                 frame.render_widget(
-                    Paragraph::new(format!(" {} — coming in #{issue}.", self.tab.label()))
+                    Paragraph::new(" Automations — coming in #38.")
                         .style(Style::default().fg(Color::DarkGray)),
                     main,
                 );
             }
-            Tab::Worktrees | Tab::Running | Tab::CiFailing => {
+            Tab::Worktrees | Tab::Running | Tab::NeedsYou | Tab::CiFailing => {
                 let pane_area = areas.pane;
                 let rows = self.rows();
                 self.grid.render(
@@ -589,11 +592,7 @@ impl App {
             .map(|tag| format!("karazhan {tag} available"));
         let right: Vec<String> = next_run.into_iter().chain(update).collect();
         let count = |f: grid::Filter| self.worktrees.iter().filter(|w| f.matches(w)).count();
-        let needs_you = self
-            .worktrees
-            .iter()
-            .filter(|w| w.status == WorktreeStatus::NeedsReview || self.attention.contains(&w.path))
-            .count();
+        let needs_you = needs_you::items(&self.worktrees, &self.attention, &self.dismissed).len();
         let counts = TabCounts([
             self.worktrees.len(),
             count(grid::Filter::Running),
@@ -641,13 +640,19 @@ impl App {
     }
 
     fn list_tab(&self) -> bool {
-        self.tab.filter().is_some()
+        self.tab.has_terminal()
     }
 
     fn rows(&self) -> Vec<ListRow> {
-        self.tab.filter().map_or_else(Vec::new, |f| {
-            grid::list_rows(&self.projects, &self.worktrees, f, &self.grid.folded)
-        })
+        match self.tab.filter() {
+            Some(f) => grid::list_rows(&self.projects, &self.worktrees, f, &self.grid.folded),
+            None if self.tab == Tab::NeedsYou => needs_you::rows(&needs_you::items(
+                &self.worktrees,
+                &self.attention,
+                &self.dismissed,
+            )),
+            None => Vec::new(),
+        }
     }
 
     fn selected_row(&self) -> Option<ListRow> {
@@ -657,10 +662,7 @@ impl App {
     }
 
     fn selected_wt(&self) -> Option<&WorktreeView> {
-        match self.selected_row()? {
-            ListRow::Worktree(i) => self.worktrees.get(i),
-            _ => None,
-        }
+        self.worktrees.get(self.selected_row()?.worktree()?)
     }
 
     fn set_tab(&mut self, tab: Tab) {
@@ -669,13 +671,21 @@ impl App {
         self.focus = Focus::Nav;
         self.grid.selected = grid::selectable_rows(&self.rows())
             .iter()
-            .position(|r| matches!(r, ListRow::Worktree(i) if Some(&self.worktrees[*i].path) == path.as_ref()))
+            .position(|r| r.worktree().map(|i| &self.worktrees[i].path) == path.as_ref())
             .unwrap_or(0);
     }
 
     fn show_worktrees(&mut self) {
         if !self.list_tab() {
             self.set_tab(Tab::Worktrees);
+        }
+    }
+
+    fn dismiss_selected(&mut self) {
+        if let Some(ListRow::NeedsYou { idx, group }) = self.selected_row() {
+            needs_you::dismiss(&mut self.dismissed, &self.worktrees[idx], group);
+            let total = grid::selectable_rows(&self.rows()).len();
+            self.grid.selected = clamp_selection(self.grid.selected, total);
         }
     }
 
@@ -693,7 +703,7 @@ impl App {
             .position(|r| match *r {
                 ListRow::Header { project: p, .. } => self.projects[p].name == project,
                 ListRow::Worktree(i) => self.worktrees[i].project == project,
-                ListRow::Empty => false,
+                _ => false,
             })
             .unwrap_or(0);
     }
@@ -1457,6 +1467,11 @@ impl App {
             KeyCode::Char('z') => {
                 self.grid.clear_pending_count();
                 self.toggle_fold();
+            }
+
+            KeyCode::Char('x') => {
+                self.grid.clear_pending_count();
+                self.dismiss_selected();
             }
 
             KeyCode::Char('c') => {
@@ -2623,6 +2638,96 @@ mod tests {
             lines[1].contains("⠋ a2  running"),
             "detail strip: {lines:#?}"
         );
+    }
+
+    fn needs_you_app() -> (App, mpsc::Receiver<ClientMsg>) {
+        use crate::ui::grid::tests::{projs, wv};
+        use crate::worktree::PrStatus;
+        let (mut app, rx) = grid_app();
+        app.projects = projs(&["p"]);
+        app.worktrees = vec![
+            wv("p", "quiet"),
+            WorktreeView {
+                status: WorktreeStatus::NeedsReview,
+                ..wv("p", "review me")
+            },
+            WorktreeView {
+                pr_status: PrStatus::ChecksFailing,
+                pr_number: Some(7),
+                ..wv("p", "red CI")
+            },
+        ];
+        app.attention.insert(app.worktrees[0].path.clone());
+        app.set_tab(Tab::NeedsYou);
+        assert_eq!(
+            app.selected_wt().map(|w| w.name.as_str()),
+            Some("quiet"),
+            "the selection follows the worktree into the tab"
+        );
+        app.grid.selected = 0;
+        (app, rx)
+    }
+
+    #[tokio::test]
+    async fn needs_you_keys_act_on_the_selected_item_and_x_dismisses_it() {
+        let (mut app, mut rx) = needs_you_app();
+        assert_eq!(selected_name(&app), Some("review me"));
+        app.handle_crossterm_event(press(KeyCode::Char('j'))).await;
+        assert_eq!(selected_name(&app), Some("red CI"));
+        app.handle_crossterm_event(press(KeyCode::Char('i'))).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientMsg::RunBuiltin { worktree_path, kind: BuiltinKind::CheckCi })
+                if worktree_path == app.worktrees[2].path
+        ));
+        assert_eq!(app.tab, Tab::NeedsYou, "acting keeps the tab");
+
+        app.handle_crossterm_event(press(KeyCode::Char('x'))).await;
+        assert_eq!(
+            selected_name(&app),
+            Some("quiet"),
+            "next item after dismiss"
+        );
+        let names: Vec<_> = grid::selectable_rows(&app.rows())
+            .iter()
+            .filter_map(|r| r.worktree())
+            .map(|i| app.worktrees[i].name.clone())
+            .collect();
+        assert_eq!(names, ["review me", "quiet"]);
+
+        app.worktrees[2].updated_at += chrono::Duration::seconds(1);
+        assert_eq!(
+            grid::selectable_rows(&app.rows()).len(),
+            3,
+            "a change brings it back"
+        );
+    }
+
+    #[test]
+    fn needs_you_tab_renders_groups_with_the_count_in_the_tab_bar() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let (mut app, _rx) = needs_you_app();
+        let mut terminal = Terminal::new(TestBackend::new(150, 12)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let lines = crate::ui::grid::tests::buffer_lines(&terminal);
+        assert!(lines[0].contains(" Needs you 3 "), "{lines:#?}");
+        assert!(lines[1].starts_with("▾ Review ───"), "{lines:#?}");
+        assert!(lines[1].contains("── 1 "), "{lines:#?}");
+        assert!(lines[2].starts_with("› ◆ review me"), "{lines:#?}");
+        assert!(lines[2].contains("agent finished"), "{lines:#?}");
+        assert!(lines[3].starts_with("▾ CI failing ───"), "{lines:#?}");
+        assert!(lines[4].contains("checks failing on #7"), "{lines:#?}");
+        assert!(
+            lines[5].starts_with("▾ Waiting for input ───"),
+            "{lines:#?}"
+        );
+        assert!(lines[6].starts_with("◆ ● quiet"), "{lines:#?}");
+        assert!(lines[6].contains("terminal rang the bell"), "{lines:#?}");
+        assert!(
+            lines[1].contains("terminal"),
+            "the pane is beside the list: {lines:#?}"
+        );
+        assert!(lines[11].contains("x dismiss"), "{lines:#?}");
     }
 
     #[tokio::test]
