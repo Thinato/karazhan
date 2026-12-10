@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use serde_json::{json, Value};
 
-pub(crate) use edit::write_atomic;
+pub(crate) use edit::{set_enabled, write_atomic};
 use tools::{Ctx, ToolError};
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];

@@ -75,6 +75,12 @@ fn help_lines(prefix: &str) -> Vec<Line<'static>> {
             key,
             desc,
         ),
+        kv(
+            "x       ",
+            "enable/disable it in the global config",
+            key,
+            desc,
+        ),
         kv("e       ", "edit the global config in $EDITOR", key, desc),
         Line::from(""),
         // ── Library view ────────────────────────────────────────────────────
