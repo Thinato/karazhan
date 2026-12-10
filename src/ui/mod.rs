@@ -1,3 +1,4 @@
+pub mod automations;
 pub mod grid;
 pub mod help;
 pub mod keymap;

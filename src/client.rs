@@ -140,7 +140,7 @@ pub fn supervisor_msg_to_app_event(msg: SupervisorMsg) -> AppEvent {
             message,
         },
         SupervisorMsg::Automations { automations } => AppEvent::Automations(automations),
-        SupervisorMsg::AutomationRun { .. } => AppEvent::Tick,
+        SupervisorMsg::AutomationRun { name, outcome } => AppEvent::AutomationRun { name, outcome },
     }
 }
 
@@ -802,6 +802,18 @@ mod tests {
             }
             other => panic!("expected TermSessions, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn automation_run_reply_reaches_the_app() {
+        let event = supervisor_msg_to_app_event(SupervisorMsg::AutomationRun {
+            name: "scout".into(),
+            outcome: ipc::AutomationOutcome::Started,
+        });
+        assert!(matches!(
+            event,
+            AppEvent::AutomationRun { name, outcome: ipc::AutomationOutcome::Started } if name == "scout"
+        ));
     }
 
     #[test]

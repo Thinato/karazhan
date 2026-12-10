@@ -66,6 +66,17 @@ fn help_lines(prefix: &str) -> Vec<Line<'static>> {
             desc,
         ),
         Line::from(""),
+        Line::from(Span::styled("Automations tab", header)),
+        Line::from(""),
+        kv("r       ", "run the selected automation now", key, desc),
+        kv(
+            "Enter   ",
+            "open its latest run in the Worktrees tab",
+            key,
+            desc,
+        ),
+        kv("e       ", "edit the global config in $EDITOR", key, desc),
+        Line::from(""),
         // ── Library view ────────────────────────────────────────────────────
         Line::from(Span::styled("Library tab", header)),
         Line::from(""),

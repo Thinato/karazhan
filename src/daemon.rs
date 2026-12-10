@@ -2115,7 +2115,7 @@ pub(crate) async fn remove_worktree(shared: &Arc<Shared>, path: &Path, _force: b
 /// automation starts (the name reduced to `[A-Za-z0-9_-]`), `kara-<uuid>`
 /// otherwise.  Only the persisted `automation` marker identifies automation
 /// worktrees; the folder name is for people.
-fn worktree_folder(automation: Option<&str>, uuid: uuid::Uuid) -> String {
+pub(crate) fn worktree_folder(automation: Option<&str>, uuid: uuid::Uuid) -> String {
     let Some(name) = automation else {
         return format!("kara-{uuid}");
     };

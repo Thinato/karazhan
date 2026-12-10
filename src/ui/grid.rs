@@ -508,7 +508,7 @@ impl Row<'_> {
     }
 }
 
-fn row_glyph(wt: &WorktreeView, spinner_frame: usize) -> (char, Color) {
+pub(crate) fn row_glyph(wt: &WorktreeView, spinner_frame: usize) -> (char, Color) {
     match wt.status {
         WorktreeStatus::Running => (spinner_glyph(spinner_frame), Color::Yellow),
         WorktreeStatus::Deleting => (spinner_glyph(spinner_frame), Color::Red),
@@ -528,7 +528,7 @@ pub(crate) fn is_automation(path: &Path) -> bool {
         .is_some_and(|n| n.to_string_lossy().starts_with("auto-"))
 }
 
-fn status_label(status: &WorktreeStatus) -> &'static str {
+pub(crate) fn status_label(status: &WorktreeStatus) -> &'static str {
     match status {
         WorktreeStatus::Idle => "idle",
         WorktreeStatus::Running => "running",
@@ -747,7 +747,7 @@ pub(crate) fn cut_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'stat
     out
 }
 
-fn fit_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
+pub(crate) fn fit_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
     let total: usize = spans.iter().map(|s| s.content.chars().count()).sum();
     if total <= max || max == 0 {
         return cut_spans(spans, max);
@@ -776,7 +776,7 @@ fn short_id(folder: &str) -> String {
 }
 
 /// Truncate a string to at most `max` characters, appending `…` if truncated.
-fn short_folder(folder: &str) -> String {
+pub(crate) fn short_folder(folder: &str) -> String {
     match folder.len().checked_sub(36) {
         Some(i)
             if folder

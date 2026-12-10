@@ -11,7 +11,6 @@ use crossterm::terminal::{
 use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout};
-use ratatui::style::{Color, Style};
 use ratatui::widgets::{Block, Paragraph};
 use ratatui::{Frame, Terminal};
 use std::collections::{HashMap, HashSet};
@@ -24,6 +23,7 @@ use crate::client::SupervisorClient;
 use crate::commands::{self, CommandId, NewWorktreeModal, Palette, WorktreeChoice};
 use crate::config::Config;
 use crate::ipc::{AutomationView, BuiltinKind, ClientMsg, ProjectInfo, TermCmd, WorktreeView};
+use crate::ui::automations::{AutomationsData, AutomationsView};
 use crate::ui::grid::{self, GridView, ListRow};
 use crate::ui::keymap::{clamp_selection, Motion};
 use crate::ui::library::{LibraryMode, LibraryView, SelectedPrompt};
@@ -108,6 +108,10 @@ pub enum AppEvent {
     /// A newer release tag exists on GitHub (startup check).
     UpdateAvailable(String),
     Automations(Vec<AutomationView>),
+    AutomationRun {
+        name: String,
+        outcome: crate::ipc::AutomationOutcome,
+    },
 }
 
 /// Grid input sub-mode.
@@ -270,6 +274,8 @@ pub struct App {
     automations: Vec<AutomationView>,
     automations_polled: Option<Instant>,
     dismissed: needs_you::Dismissed,
+    automations_view: AutomationsView,
+    rules: Vec<crate::scheduler::config::Automation>,
     /// Which Grid-view side receives keys.
     focus: Focus,
     /// The prefix key was pressed and the next key is a pane command.
@@ -302,6 +308,7 @@ impl App {
         // (same as the grid) — prompts now live at <project>/.karazhan/prompts/.
         let library = LibraryView::new();
         let prefix = crate::config::parse_prefix(&config.terminal_prefix);
+        let rules = crate::scheduler::config::compile(&config.automations);
 
         Self {
             running: true,
@@ -330,6 +337,8 @@ impl App {
             automations: Vec::new(),
             automations_polled: None,
             dismissed: needs_you::Dismissed::new(),
+            automations_view: AutomationsView::default(),
+            rules,
             focus: Focus::Nav,
             prefix_pending: false,
             prefix,
@@ -421,10 +430,18 @@ impl App {
                 self.library.render_tab(frame, areas.list, preview);
             }
             Tab::Automations => {
-                frame.render_widget(
-                    Paragraph::new(" Automations — coming in #38.")
-                        .style(Style::default().fg(Color::DarkGray)),
-                    main,
+                let detail = areas.detail.map_or(areas.pane, |d| d.union(areas.pane));
+                self.automations_view.render(
+                    frame,
+                    areas.list,
+                    detail,
+                    &AutomationsData {
+                        automations: &self.automations,
+                        rules: &self.rules,
+                        worktrees: &self.worktrees,
+                        compact: areas.detail.is_some(),
+                        tz: chrono::Local,
+                    },
                 );
             }
             Tab::Worktrees | Tab::Running | Tab::NeedsYou | Tab::CiFailing => {
@@ -517,8 +534,10 @@ impl App {
             .or_else(|_| std::env::var("VISUAL"))
             .unwrap_or_default();
         let editor = editor.trim();
+        let config = Config::config_path().as_deref() == Some(path);
         if editor.is_empty() {
             self.library.status = Some("set $EDITOR to edit prompts".to_string());
+            self.status_message = self.library.status.clone().filter(|_| config);
             return;
         }
 
@@ -557,18 +576,21 @@ impl App {
         }
         let _ = terminal.clear();
 
-        match status {
-            Ok(s) if s.success() => {
-                self.library.reload_keep_selection();
-                self.library.status = Some("prompt saved".to_string());
+        let msg = match status {
+            Ok(s) if s.success() && config => {
+                "config saved; restart the daemon (Q) to apply it".into()
             }
-            Ok(s) => {
-                self.library.reload_keep_selection();
-                self.library.status = Some(format!("editor exited with status {s}"));
-            }
-            Err(e) => {
-                self.library.status = Some(format!("could not launch editor '{program}': {e}"));
-            }
+            Ok(s) if s.success() => "prompt saved".to_string(),
+            Ok(s) => format!("editor exited with status {s}"),
+            Err(e) => format!("could not launch editor '{program}': {e}"),
+        };
+        if config {
+            self.config = Config::load();
+            self.rules = crate::scheduler::config::compile(&self.config.automations);
+            self.status_message = Some(msg);
+        } else {
+            self.library.reload_keep_selection();
+            self.library.status = Some(msg);
         }
     }
 
@@ -666,6 +688,9 @@ impl App {
     }
 
     fn set_tab(&mut self, tab: Tab) {
+        if tab == Tab::Automations {
+            self.automations_polled = None;
+        }
         let path = self.selected_wt().map(|w| w.path.clone());
         self.tab = tab;
         self.focus = Focus::Nav;
@@ -835,6 +860,8 @@ impl App {
 
             if self.tab == Tab::Library {
                 self.handle_library_key(code, modifiers).await;
+            } else if self.tab == Tab::Automations {
+                self.handle_automations_key(code).await;
             } else {
                 self.handle_grid_key(code, modifiers).await;
             }
@@ -1357,6 +1384,56 @@ impl App {
                 _ => {}
             },
         }
+    }
+
+    async fn handle_automations_key(&mut self, code: KeyCode) {
+        self.status_message = None;
+        let total = self.automations.len();
+        let view = &mut self.automations_view;
+        match code {
+            KeyCode::Tab => self.execute_command(CommandId::SwitchView).await,
+            KeyCode::BackTab => self.set_tab(self.tab.prev()),
+            KeyCode::Char('j') | KeyCode::Down => {
+                view.selected = grid::move_in_list(view.selected, total, Motion::Down)
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                view.selected = grid::move_in_list(view.selected, total, Motion::Up)
+            }
+            KeyCode::Char('g') => view.selected = 0,
+            KeyCode::Char('G') => view.selected = total.saturating_sub(1),
+            KeyCode::Char('r') => {
+                if let Some(a) = self.automations.get(view.selected) {
+                    let name = a.name.clone();
+                    self.set_status(format!("{name}: running…"));
+                    self.client.send(ClientMsg::RunAutomation { name }).await;
+                }
+            }
+            KeyCode::Enter => self.open_latest_run(),
+            KeyCode::Char('e') => match Config::config_path() {
+                Some(path) => self.pending_edit = Some(path),
+                None => self.set_status("no config path: set $HOME or $XDG_CONFIG_HOME"),
+            },
+            KeyCode::Char('A') => self.execute_command(CommandId::AddProject).await,
+            KeyCode::Char('Q') => self.execute_command(CommandId::StopDaemon).await,
+            KeyCode::Char('q') => self.execute_command(CommandId::Quit).await,
+            _ => {}
+        }
+    }
+
+    fn open_latest_run(&mut self) {
+        let Some(a) = self.automations.get(self.automations_view.selected) else {
+            return;
+        };
+        let Some(&idx) = crate::ui::automations::runs(&a.name, &self.worktrees).first() else {
+            let msg = format!("{}: no runs yet", a.name);
+            return self.set_status(msg);
+        };
+        self.grid.folded.remove(&self.worktrees[idx].project);
+        self.set_tab(Tab::Worktrees);
+        self.grid.selected = grid::selectable_rows(&self.rows())
+            .iter()
+            .position(|r| r.worktree() == Some(idx))
+            .unwrap_or(0);
     }
 
     // -----------------------------------------------------------------------
@@ -1996,6 +2073,10 @@ impl App {
             }
             AppEvent::UpdateAvailable(tag) => self.update_available = Some(tag),
             AppEvent::Automations(automations) => self.automations = automations,
+            AppEvent::AutomationRun { name, outcome } => {
+                self.set_status(format!("{name}: {outcome}"));
+                self.automations_polled = None;
+            }
         }
     }
 
@@ -2728,6 +2809,112 @@ mod tests {
             "the pane is beside the list: {lines:#?}"
         );
         assert!(lines[11].contains("x dismiss"), "{lines:#?}");
+    }
+
+    fn automations_app() -> (App, mpsc::Receiver<ClientMsg>) {
+        use crate::ui::grid::tests::{projs, wv};
+        let (mut app, rx) = grid_app();
+        app.projects = projs(&["core"]);
+        let run = |folder: &str, mins: i64| WorktreeView {
+            path: PathBuf::from(format!("/wt/core/{folder}")),
+            created_at: Utc::now() - chrono::Duration::minutes(mins),
+            ..wv("core", folder)
+        };
+        app.worktrees = vec![
+            wv("core", "by hand"),
+            run("auto-scout-1a2b3c4d-0000-4000-8000-000000000000", 60),
+            run("auto-scout-2a2b3c4d-0000-4000-8000-000000000000", 5),
+        ];
+        app.rules =
+            crate::scheduler::config::compile(&[crate::scheduler::config::AutomationRule {
+                name: "scout".into(),
+                project: "core".into(),
+                prompt: "scout".into(),
+                at: vec!["09:00".into()],
+                ..Default::default()
+            }]);
+        app.automations = vec![crate::ipc::AutomationView {
+            name: "scout".into(),
+            project: "core".into(),
+            enabled: true,
+            next_run: None,
+            last_fired: None,
+            last_outcome: None,
+            last_outcome_at: None,
+        }];
+        app.set_tab(Tab::Automations);
+        (app, rx)
+    }
+
+    #[tokio::test]
+    async fn automations_r_runs_now_and_reports_the_outcome_in_the_footer() {
+        let (mut app, mut rx) = automations_app();
+        app.automations_polled = Some(Instant::now());
+        app.handle_crossterm_event(press(KeyCode::Char('r'))).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientMsg::RunAutomation { name }) if name == "scout"
+        ));
+        assert_eq!(app.status_message.as_deref(), Some("scout: running…"));
+        app.handle_app_event(AppEvent::AutomationRun {
+            name: "scout".into(),
+            outcome: crate::ipc::AutomationOutcome::Started,
+        });
+        assert_eq!(app.status_message.as_deref(), Some("scout: started"));
+        assert!(app.automations_polled.is_none(), "the list refreshes");
+    }
+
+    #[tokio::test]
+    async fn automations_enter_opens_the_latest_run_and_e_edits_the_config() {
+        let (mut app, _rx) = automations_app();
+        app.grid.folded.insert("core".into());
+        app.handle_crossterm_event(press(KeyCode::Enter)).await;
+        assert_eq!(app.tab, Tab::Worktrees);
+        assert_eq!(
+            app.selected_wt().map(|w| w.path.clone()),
+            Some(app.worktrees[2].path.clone())
+        );
+        assert!(app.grid.folded.is_empty(), "its project unfolds");
+
+        app.set_tab(Tab::Automations);
+        app.handle_crossterm_event(press(KeyCode::Char('e'))).await;
+        assert_eq!(app.pending_edit, Config::config_path());
+    }
+
+    #[test]
+    fn automations_tab_renders_the_list_and_the_detail_pane() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let (mut app, _rx) = automations_app();
+        let mut terminal = Terminal::new(TestBackend::new(150, 18)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let lines = crate::ui::grid::tests::buffer_lines(&terminal);
+        assert!(lines[0].contains(" Automations 1 "), "{lines:#?}");
+        assert!(
+            lines[1].starts_with("› ⏱ scout            core      daily 09:00"),
+            "{lines:#?}"
+        );
+        assert!(lines[2].starts_with("     └ never run"), "{lines:#?}");
+        assert!(lines[1].contains("─ scout ─"), "detail title: {lines:#?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("schedule     mon tue wed thu fri sat sun at 09:00")),
+            "{lines:#?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("RUNS")), "{lines:#?}");
+        assert_eq!(
+            lines.iter().filter(|l| l.contains("auto-scout-")).count(),
+            2,
+            "{lines:#?}"
+        );
+        assert!(
+            lines[16].contains("r run now · ⏎ open the run's worktree · e edit config"),
+            "{lines:#?}"
+        );
+        assert!(
+            lines[17].contains("r run now") && lines[17].contains("e edit config"),
+            "{lines:#?}"
+        );
     }
 
     #[tokio::test]
