@@ -475,7 +475,9 @@ WantedBy=default.target
 ### MCP server
 
 `karazhan mcp` serves karazhan's worktree tools to Claude Code (or any MCP
-client) over stdio. Add it once for every project:
+client) over stdio. Sessions karazhan starts already get it (see
+[New worktrees run in the terminal](#new-worktrees-run-in-the-terminal)); for
+any other Claude, add it once for every project:
 
 ```bash
 claude mcp add --scope user karazhan -- karazhan mcp
