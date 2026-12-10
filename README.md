@@ -465,6 +465,36 @@ RestartSec=10
 WantedBy=default.target
 ```
 
+### MCP server
+
+`karazhan mcp` serves karazhan's worktree tools to Claude Code (or any MCP
+client) over stdio. Add it once for every project:
+
+```bash
+claude mcp add --scope user karazhan -- karazhan mcp
+```
+
+It talks to the running daemon and never starts or restarts it: if the daemon
+is down, or is a different karazhan version, the tools say so and you open
+karazhan (or restart the daemon) yourself, since a restart ends its terminal
+sessions. Its log is `mcp.log` next to the daemon socket.
+
+| Tool | Does |
+|---|---|
+| `list_projects` | projects with path and worktree count |
+| `list_worktrees` | every worktree (optional `project` / `status` filter): name, folder, branch, status, PR and CI, unresolved comments, age, automation flag, path |
+| `get_worktree` | one worktree in full: PR title and url, prompt, current activity, last summary, session id |
+| `whoami` | the worktree of the karazhan session calling it |
+| `rename_worktree` | `worktree`, `name` |
+| `new_worktree` | `project` plus either `prompt` (a library slug) or `body` (text); starts the agent and returns the new worktree |
+| `remove_worktree` | deletes a worktree; refuses the root checkout, the caller's own worktree, and any worktree with uncommitted changes or commits on no remote (unless its PR is merged) |
+
+A `worktree` argument is a full path, a folder name, a short id (the first 8
+characters of the folder's uuid), an exact name, or `self`. `self` is the
+worktree in `KARAZHAN_WORKTREE`, which karazhan sets in the terminals it
+starts; `get_worktree` and `rename_worktree` default to it. A name or id that
+matches several worktrees is an error that lists them.
+
 ### State & logs
 
 Karazhan persists per-worktree metadata (PR number, status, auto-continue flag)

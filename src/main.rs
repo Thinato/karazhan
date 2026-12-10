@@ -5,6 +5,7 @@ mod config;
 pub mod daemon;
 mod hooks;
 pub mod ipc;
+mod mcp;
 mod pr_status_store;
 mod project_config;
 mod projects;
@@ -65,6 +66,8 @@ enum Command {
         #[command(subcommand)]
         action: Option<AutomationsAction>,
     },
+    /// Serve karazhan's worktree tools over MCP on stdio (never starts the daemon)
+    Mcp,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -155,8 +158,12 @@ fn main() -> Result<()> {
     }
 
     let args = Args::parse();
-    if let Some(Command::Automations { action }) = args.command {
-        return client::automations(action.map(|AutomationsAction::Run { name }| name));
+    match args.command {
+        Some(Command::Automations { action }) => {
+            return client::automations(action.map(|AutomationsAction::Run { name }| name));
+        }
+        Some(Command::Mcp) => return mcp::run(),
+        None => {}
     }
 
     // Otherwise build the client runtime and run the existing async TUI logic.
