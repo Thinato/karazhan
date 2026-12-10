@@ -1,0 +1,365 @@
+mod resolve;
+mod socket;
+mod tools;
+
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+use anyhow::Result;
+use serde_json::{json, Value};
+
+use tools::Ctx;
+
+const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+pub fn run() -> Result<()> {
+    let logfile = crate::ipc::ensure_sock_dir()?.join("mcp.log");
+    let _guard = init_tracing(&logfile);
+    let self_path = std::env::var_os("KARAZHAN_WORKTREE")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    tracing::info!(self_path = ?self_path, "mcp: starting");
+    let mut ctx = Ctx {
+        daemon: Box::new(socket::Socket::new(crate::ipc::resolve_socket_path())?),
+        self_path,
+    };
+    serve(std::io::stdin().lock(), std::io::stdout().lock(), &mut ctx)
+}
+
+fn init_tracing(logfile: &std::path::Path) -> tracing_appender::non_blocking::WorkerGuard {
+    use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+    let appender = tracing_appender::rolling::never(
+        logfile.parent().unwrap_or(std::path::Path::new(".")),
+        logfile.file_name().unwrap_or_default(),
+    );
+    let (writer, guard) = tracing_appender::non_blocking(appender);
+    let _ = tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with(fmt::layer().with_writer(writer).with_ansi(false))
+        .try_init();
+    guard
+}
+
+fn serve(input: impl BufRead, mut output: impl Write, ctx: &mut Ctx) -> Result<()> {
+    for line in input.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(reply) = handle(ctx, &line) {
+            writeln!(output, "{reply}")?;
+            output.flush()?;
+        }
+    }
+    Ok(())
+}
+
+fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message.into() } })
+}
+
+fn handle(ctx: &mut Ctx, line: &str) -> Option<Value> {
+    let msg: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => return Some(error(Value::Null, -32700, format!("parse error: {e}"))),
+    };
+    let Some(method) = msg.get("method").and_then(Value::as_str) else {
+        if msg.get("result").is_some() || msg.get("error").is_some() {
+            return None;
+        }
+        let id = msg.get("id").cloned().unwrap_or(Value::Null);
+        return Some(error(id, -32600, "invalid request"));
+    };
+    let id = msg.get("id").cloned()?;
+    let params = msg.get("params").cloned().unwrap_or(json!({}));
+    tracing::debug!(method, "mcp: request");
+    let result = match method {
+        "initialize" => Ok(initialize(&params)),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({
+            "tools": tools::tools().iter().map(tools::Tool::definition).collect::<Vec<_>>()
+        })),
+        "tools/call" => call_tool(ctx, &params),
+        _ => Err((-32601, format!("method not found: {method}"))),
+    };
+    Some(match result {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err((code, message)) => error(id, code, message),
+    })
+}
+
+fn initialize(params: &Value) -> Value {
+    let requested = params.get("protocolVersion").and_then(Value::as_str);
+    let version = PROTOCOL_VERSIONS
+        .iter()
+        .find(|v| Some(**v) == requested)
+        .unwrap_or(&PROTOCOL_VERSIONS[0]);
+    json!({
+        "protocolVersion": version,
+        "capabilities": { "tools": { "listChanged": false } },
+        "serverInfo": { "name": "karazhan", "version": env!("CARGO_PKG_VERSION") },
+    })
+}
+
+fn call_tool(ctx: &mut Ctx, params: &Value) -> Result<Value, (i64, String)> {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or((-32602, "tools/call needs a string `name`".to_string()))?;
+    let args = match params.get("arguments") {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(m)) => m.clone(),
+        Some(_) => return Err((-32602, "`arguments` must be an object".into())),
+    };
+    let tool = tools::tools()
+        .into_iter()
+        .find(|t| t.name == name)
+        .ok_or((-32602, format!("unknown tool: {name}")))?;
+    let (text, is_error) = match (tool.call)(ctx, &args) {
+        Ok(text) => (text, false),
+        Err(text) => {
+            tracing::info!(tool = name, "mcp: tool error: {text}");
+            (text, true)
+        }
+    };
+    Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve::tests::view;
+    use super::tools::Daemon;
+    use super::*;
+    use crate::ipc::{ProjectInfo, WorktreeView};
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Fake {
+        projects: Vec<ProjectInfo>,
+        worktrees: Vec<WorktreeView>,
+        sessions: std::collections::HashMap<PathBuf, Vec<u8>>,
+        sent: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Daemon for Fake {
+        fn state(&mut self) -> Result<(Vec<ProjectInfo>, Vec<WorktreeView>)> {
+            Ok((self.projects.clone(), self.worktrees.clone()))
+        }
+        fn rename(&mut self, path: &Path, name: &str) -> Result<()> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push(format!("rename {} {name}", path.display()));
+            Ok(())
+        }
+        fn create(
+            &mut self,
+            project: &str,
+            slug: Option<String>,
+            body: String,
+        ) -> Result<WorktreeView> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push(format!("create {project} {slug:?} {body}"));
+            Ok(view("/wt/core/kara-new", project, "Unnamed"))
+        }
+        fn remove(&mut self, path: &Path) -> Result<String> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push(format!("remove {}", path.display()));
+            Ok("removed".into())
+        }
+        fn sessions(&mut self) -> Result<std::collections::HashMap<PathBuf, Vec<u8>>> {
+            Ok(self.sessions.clone())
+        }
+    }
+
+    fn ctx(self_path: Option<&str>) -> (Ctx, Arc<Mutex<Vec<String>>>) {
+        let fake = Fake {
+            projects: vec![ProjectInfo {
+                name: "core".into(),
+                path: "/repo/core".into(),
+            }],
+            worktrees: vec![
+                view("/repo/core", "core", "Unnamed"),
+                view(
+                    "/wt/core/kara-1a2b3c4d-0000-4000-8000-000000000000",
+                    "core",
+                    "Fix login",
+                ),
+            ],
+            sessions: [(
+                PathBuf::from("/wt/core/kara-1a2b3c4d-0000-4000-8000-000000000000"),
+                vec![2],
+            )]
+            .into(),
+            ..Fake::default()
+        };
+        let sent = Arc::clone(&fake.sent);
+        let ctx = Ctx {
+            daemon: Box::new(fake),
+            self_path: self_path.map(PathBuf::from),
+        };
+        (ctx, sent)
+    }
+
+    fn call(ctx: &mut Ctx, req: Value) -> Value {
+        handle(ctx, &req.to_string()).expect("a reply")
+    }
+
+    #[test]
+    fn initialize_echoes_a_supported_version_else_offers_the_latest() {
+        let (mut c, _) = ctx(None);
+        let init = |v: &str| json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":v,"capabilities":{},"clientInfo":{"name":"t","version":"0"}}});
+        let r = call(&mut c, init("2025-06-18"));
+        assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(r["result"]["serverInfo"]["name"], "karazhan");
+        assert!(r["result"]["capabilities"]["tools"].is_object());
+        let r = call(&mut c, init("1999-01-01"));
+        assert_eq!(r["result"]["protocolVersion"], PROTOCOL_VERSIONS[0]);
+    }
+
+    #[test]
+    fn notifications_and_responses_get_no_reply() {
+        let (mut c, _) = ctx(None);
+        assert_eq!(
+            handle(
+                &mut c,
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            handle(
+                &mut c,
+                r#"{"jsonrpc":"2.0","method":"tools/call","params":{}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            handle(&mut c, r#"{"jsonrpc":"2.0","id":3,"result":{}}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn protocol_errors_use_json_rpc_codes() {
+        let (mut c, _) = ctx(None);
+        assert_eq!(
+            handle(&mut c, "{not json").unwrap()["error"]["code"],
+            -32700
+        );
+        assert_eq!(
+            call(&mut c, json!({"jsonrpc":"2.0","id":1,"method":"nope"}))["error"]["code"],
+            -32601
+        );
+        let bad = [
+            json!({}),
+            json!({"name": 3}),
+            json!({"name": "list_projects", "arguments": [1]}),
+            json!({"name": "no_such_tool"}),
+        ];
+        for params in bad {
+            let r = call(
+                &mut c,
+                json!({"jsonrpc":"2.0","id":"x","method":"tools/call","params":params}),
+            );
+            assert_eq!(r["error"]["code"], -32602, "{r}");
+            assert_eq!(r["id"], "x");
+        }
+        let r = call(&mut c, json!({"jsonrpc":"2.0","id":2,"method":"ping"}));
+        assert_eq!(r["result"], json!({}));
+    }
+
+    #[test]
+    fn tool_failures_are_is_error_results() {
+        let (mut c, sent) = ctx(None);
+        let r = call(
+            &mut c,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"remove_worktree","arguments":{"worktree":"core"}}}),
+        );
+        assert_eq!(r["result"]["isError"], true);
+        assert!(r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("root checkout"));
+        let r = call(
+            &mut c,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"remove_worktree","arguments":{"worktree":"Fix login"}}}),
+        );
+        assert!(r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("terminal session(s) 2 are open"));
+        let r = call(
+            &mut c,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"new_worktree","arguments":{"project":"core","prompt":"a","body":"b"}}}),
+        );
+        assert!(r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("exactly one"));
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn serves_a_session_over_stdio() {
+        let me = "/wt/core/kara-1a2b3c4d-0000-4000-8000-000000000000";
+        let (mut c, sent) = ctx(Some(me));
+        let input = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_worktrees","arguments":{"status":"idle"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"whoami"}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"rename_worktree","arguments":{"name":"Fix auth"}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"remove_worktree","arguments":{"worktree":"self"}}}),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"new_worktree","arguments":{"project":"core","body":"do it"}}}),
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"list_projects"}}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        let mut out = Vec::new();
+        serve(input.as_bytes(), &mut out, &mut c).unwrap();
+        let replies: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            replies
+                .iter()
+                .map(|r| r["id"].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        let text = |i: usize| {
+            replies[i]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 7);
+        assert!(
+            text(2).contains("Fix login") && text(2).contains("kara-1a2b3c4d"),
+            "{}",
+            text(2)
+        );
+        assert!(text(3).contains(me));
+        assert!(text(4).contains("Fix auth"));
+        assert_eq!(replies[5]["result"]["isError"], true);
+        assert!(text(5).contains("this session"));
+        assert!(text(6).contains("kara-new"));
+        assert!(text(7).contains("core (2 worktrees)"));
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [
+                format!("rename {me} Fix auth"),
+                "create core None do it".to_string()
+            ]
+        );
+    }
+}

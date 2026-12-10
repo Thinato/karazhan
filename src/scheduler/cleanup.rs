@@ -73,7 +73,7 @@ pub async fn sweep(shared: &Arc<Shared>, now: DateTime<Utc>) {
 /// With `pr_merged`, commits on no remote are allowed: a squash merge lands
 /// the work under a new commit and deletes the branch, so the originals are
 /// on no remote even though nothing is lost.
-fn unsaved_work(path: &Path, pr_merged: bool) -> Option<String> {
+pub(crate) fn unsaved_work(path: &Path, pr_merged: bool) -> Option<String> {
     let git = |args: &[&str]| {
         let out = Command::new("git")
             .arg("-C")
