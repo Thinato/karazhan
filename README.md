@@ -593,6 +593,35 @@ when    = "karazhan feedback --json | grep -q '\"key\"'"  # only when there is s
 The `when` runs in the daemon's environment, so `karazhan` must be on the
 daemon's `PATH`; the agent also needs an authenticated `gh`.
 
+#### Fixing feedback issues
+
+`.karazhan/prompts/feedback-fix.md` takes **one** open `feedback` issue per run
+to a PR. It skips issues with an assignee, a PR that references them, an
+`issue-<n>-*` branch, or a "picked up by fix-feedback" comment under 24 hours
+old, then claims the one with the most reports with that comment. It posts a
+plan comment and follows CONTRIBUTING.md: branch, test, `scripts/check.sh`,
+version bump, PR (`needs-human-check` when users would see the change), CI
+watched until green. It comments questions on the issue and stops instead when
+the fix is unclear, over about 400 lines, changes the wire protocol, touches
+the daemon's process handling, is security-sensitive, or needs an owner
+decision. It never merges, never edits issues beyond its comments, and never
+runs a `karazhan` client against the live daemon (a dev build's protocol
+mismatch would restart it). To run it:
+
+```toml
+[[automations]]
+name    = "fix-feedback"
+project = "karazhan"                     # the name you registered this repo under
+prompt  = "feedback-fix"
+days    = ["mon", "tue", "wed", "thu", "fri"]
+at      = ["11:00"]
+when    = "gh issue list -R Thinato/karazhan --label feedback --state open --limit 1 --json number -q '.[].number' | grep -q ."
+```
+
+The `when` needs an authenticated `gh` on the daemon's `PATH`. It only checks
+that a `feedback` issue is open; when all of them are taken, the run reports
+that and stops without changes.
+
 ### State & logs
 
 Karazhan persists per-worktree metadata (PR number, status, auto-continue flag)
