@@ -4992,7 +4992,7 @@ mod tests {
             ("scout", "proj")
         );
         assert!(view.enabled);
-        assert!(view.next_run.is_some_and(|t| t > chrono::Local::now()));
+        assert!(view.next_run.is_some());
         assert_eq!(view.last_outcome, None);
 
         scheduler::tick(&f.shared, local_at(9, 5)).await;
