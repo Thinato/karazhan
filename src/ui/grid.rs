@@ -35,6 +35,7 @@ pub struct ListData<'a> {
     pub spinner_frame: usize,
     pub now: DateTime<Utc>,
     pub compact: bool,
+    pub filter: Filter,
 }
 
 pub struct GridView {
@@ -42,6 +43,7 @@ pub struct GridView {
     /// Digit prefix accumulated while the user types a count before `G`.
     pub pending_count: Option<usize>,
     pub scroll: usize,
+    pub folded: HashSet<String>,
 }
 
 impl GridView {
@@ -50,6 +52,7 @@ impl GridView {
             selected: 0,
             pending_count: None,
             scroll: 0,
+            folded: HashSet::new(),
         }
     }
 
@@ -73,14 +76,21 @@ impl GridView {
         self.pending_count = None;
     }
 
-    pub fn render(&mut self, frame: &mut Frame, area: Rect, data: &ListData) {
-        if data.projects.is_empty() {
-            let msg = Paragraph::new(" No worktrees found.  Add a project with `A`.")
-                .style(Style::default().fg(Color::DarkGray));
-            frame.render_widget(msg, area);
+    pub fn render(&mut self, frame: &mut Frame, area: Rect, data: &ListData, rows: &[ListRow]) {
+        let empty = match data.filter {
+            _ if data.projects.is_empty() => Some(" No worktrees found.  Add a project with `A`."),
+            Filter::Running if rows.is_empty() => Some(" No running worktrees."),
+            Filter::CiFailing if rows.is_empty() => Some(" No worktrees with failing CI."),
+            _ => None,
+        };
+        if let Some(msg) = empty {
+            frame.render_widget(
+                Paragraph::new(msg).style(Style::default().fg(Color::DarkGray)),
+                area,
+            );
             return;
         }
-        let (lines, selected) = list_lines(data, self.selected, area.width as usize);
+        let (lines, selected) = list_lines(data, rows, self.selected, area.width as usize);
         self.scroll = scroll_offset(self.scroll, selected, lines.len(), area.height as usize);
         frame.render_widget(Paragraph::new(lines).scroll((self.scroll as u16, 0)), area);
     }
@@ -119,83 +129,165 @@ pub fn move_in_list(selected: usize, total: usize, motion: Motion) -> usize {
     }
 }
 
-pub struct ProjectGroup<'a> {
-    pub project: &'a ProjectInfo,
-    pub worktrees: Vec<&'a WorktreeView>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filter {
+    All,
+    Running,
+    CiFailing,
 }
 
-pub fn group_by_project<'a>(
-    projects: &'a [ProjectInfo],
-    worktrees: &'a [WorktreeView],
-) -> Vec<ProjectGroup<'a>> {
-    projects
-        .iter()
-        .map(|project| ProjectGroup {
+impl Filter {
+    pub fn matches(self, wt: &WorktreeView) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Running => wt.status == WorktreeStatus::Running,
+            Filter::CiFailing => {
+                wt.status == WorktreeStatus::CIFailing || wt.pr_status == PrStatus::ChecksFailing
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListRow {
+    Header {
+        project: usize,
+        count: usize,
+        folded: bool,
+    },
+    Empty,
+    Worktree(usize),
+}
+
+impl ListRow {
+    pub fn selectable(&self) -> bool {
+        matches!(
+            self,
+            ListRow::Worktree(_) | ListRow::Header { folded: true, .. }
+        )
+    }
+}
+
+pub fn list_rows(
+    projects: &[ProjectInfo],
+    worktrees: &[WorktreeView],
+    filter: Filter,
+    folded: &HashSet<String>,
+) -> Vec<ListRow> {
+    let mut rows = Vec::new();
+    for (project, info) in projects.iter().enumerate() {
+        let members: Vec<usize> = worktrees
+            .iter()
+            .enumerate()
+            .filter(|(_, wt)| wt.project == info.name && filter.matches(wt))
+            .map(|(i, _)| i)
+            .collect();
+        if filter != Filter::All && members.is_empty() {
+            continue;
+        }
+        let folded = folded.contains(&info.name);
+        rows.push(ListRow::Header {
             project,
-            worktrees: worktrees
-                .iter()
-                .filter(|wt| wt.project == project.name)
-                .collect(),
-        })
-        .collect()
+            count: members.len(),
+            folded,
+        });
+        if folded {
+            continue;
+        }
+        if members.is_empty() {
+            rows.push(ListRow::Empty);
+        }
+        rows.extend(members.into_iter().map(ListRow::Worktree));
+    }
+    rows
+}
+
+pub fn selectable_rows(rows: &[ListRow]) -> Vec<ListRow> {
+    rows.iter().copied().filter(ListRow::selectable).collect()
 }
 
 pub fn list_lines(
     data: &ListData,
+    rows: &[ListRow],
     selected: usize,
     width: usize,
 ) -> (Vec<Line<'static>>, (usize, usize)) {
     let mut lines = Vec::new();
     let mut selected_lines = (0, 0);
-    let mut flat = 0;
-    for group in group_by_project(data.projects, data.worktrees) {
-        let header = lines.len();
-        let repo = data
-            .repos
-            .get(&group.project.path)
-            .and_then(|r| r.as_deref())
-            .filter(|_| !data.compact);
-        lines.push(header_line(
-            &group.project.name,
-            repo,
-            group.worktrees.len(),
-            width,
-        ));
-        if group.worktrees.is_empty() {
-            lines.push(Line::styled(
+    let mut item = 0;
+    let mut header = 0;
+    for (i, row) in rows.iter().enumerate() {
+        let is_selected = row.selectable() && item == selected;
+        let start = lines.len();
+        match *row {
+            ListRow::Header {
+                project,
+                count,
+                folded,
+            } => {
+                header = start;
+                let info = &data.projects[project];
+                let repo = data
+                    .repos
+                    .get(&info.path)
+                    .and_then(|r| r.as_deref())
+                    .filter(|_| !data.compact);
+                lines.push(header_line(
+                    &info.name,
+                    repo,
+                    count,
+                    folded,
+                    is_selected,
+                    width,
+                ));
+            }
+            ListRow::Empty => lines.push(Line::styled(
                 "   (no worktrees)",
                 Style::default().fg(Color::DarkGray),
-            ));
-        }
-        for (local, wt) in group.worktrees.into_iter().enumerate() {
-            let is_selected = flat == selected;
-            let start = if local == 0 { header } else { lines.len() };
-            let row = Row {
-                wt,
-                is_root: wt.path == group.project.path,
-                selected: is_selected,
-                attention: data.attention.contains(&wt.path),
-                spinner_frame: data.spinner_frame,
-                now: data.now,
-            };
-            if data.compact {
-                lines.push(row.tree_line(width));
-            } else {
-                lines.extend(row.lines(width));
+            )),
+            ListRow::Worktree(idx) => {
+                let wt = &data.worktrees[idx];
+                let row = Row {
+                    wt,
+                    is_root: data.projects.iter().any(|p| p.path == wt.path),
+                    selected: is_selected,
+                    attention: data.attention.contains(&wt.path),
+                    spinner_frame: data.spinner_frame,
+                    now: data.now,
+                };
+                if data.compact {
+                    lines.push(row.tree_line(width));
+                } else {
+                    lines.extend(row.lines(width));
+                }
             }
-            if is_selected {
-                selected_lines = (start, lines.len() - 1);
-            }
-            flat += 1;
         }
+        if is_selected {
+            let first_in_group = i > 0 && matches!(rows[i - 1], ListRow::Header { .. });
+            let start = if first_in_group { header } else { start };
+            selected_lines = (start, lines.len() - 1);
+        }
+        item += row.selectable() as usize;
     }
     (lines, selected_lines)
 }
 
-fn header_line(name: &str, repo: Option<&str>, count: usize, width: usize) -> Line<'static> {
+pub(crate) fn header_line(
+    name: &str,
+    repo: Option<&str>,
+    count: usize,
+    folded: bool,
+    selected: bool,
+    width: usize,
+) -> Line<'static> {
     let dim = Style::default().fg(Color::DarkGray);
+    let marker = match (selected, folded) {
+        (true, _) => "› ▸ ",
+        (false, true) => "▸ ",
+        (false, false) => "▾ ",
+    };
     let mut spans = vec![
-        Span::styled("▾ ", Style::default().fg(Color::Cyan)),
+        Span::styled(marker, Style::default().fg(Color::Cyan)),
         Span::styled(
             name.to_string(),
             Style::default()
@@ -218,7 +310,12 @@ fn header_line(name: &str, repo: Option<&str>, count: usize, width: usize) -> Li
         dim,
     ));
     spans.push(Span::styled(count, dim));
-    Line::from(cut_spans(spans, width))
+    let line = Line::from(cut_spans(spans, width));
+    if selected {
+        line.style(Style::default().bg(Color::DarkGray))
+    } else {
+        line
+    }
 }
 
 struct Row<'a> {
@@ -523,51 +620,6 @@ pub fn format_age(secs: i64) -> String {
     }
 }
 
-pub fn top_bar_line(
-    worktrees: &[WorktreeView],
-    attention: &HashSet<PathBuf>,
-    spinner_frame: usize,
-    next_run: Option<&str>,
-    update: Option<&str>,
-) -> Line<'static> {
-    let count = |f: &dyn Fn(&WorktreeView) -> bool| worktrees.iter().filter(|w| f(w)).count();
-    let running = count(&|w| w.status == WorktreeStatus::Running);
-    let needs_you =
-        count(&|w| w.status == WorktreeStatus::NeedsReview || attention.contains(&w.path));
-    let ci_failing =
-        count(&|w| w.status == WorktreeStatus::CIFailing || w.pr_status == PrStatus::ChecksFailing);
-
-    let mut spans = vec![
-        Span::styled(
-            " karazhan ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(format!("  {} worktrees", worktrees.len())),
-    ];
-    let items = [
-        (running > 0).then(|| {
-            (
-                format!("{} {running} running", spinner_glyph(spinner_frame)),
-                Color::Yellow,
-            )
-        }),
-        (needs_you > 0).then(|| (format!("◆ {needs_you} needs you"), Color::Magenta)),
-        (ci_failing > 0).then(|| (format!("✗ {ci_failing} CI failing"), Color::Red)),
-        next_run.map(|next| (format!("⏱ next {next}"), Color::Cyan)),
-        update.map(|tag| (format!("karazhan {tag} available"), Color::DarkGray)),
-    ];
-    for (text, color) in items.into_iter().flatten() {
-        spans.push(Span::styled(
-            format!("  {text}"),
-            Style::default().fg(color),
-        ));
-    }
-    Line::from(spans)
-}
-
 pub fn next_automation(automations: &[AutomationView]) -> Option<&AutomationView> {
     automations
         .iter()
@@ -578,7 +630,7 @@ pub fn next_automation(automations: &[AutomationView]) -> Option<&AutomationView
 }
 
 pub enum FooterBody<'a> {
-    Hints { term: bool, prefix: &'a str },
+    Hints(Vec<(String, &'static str)>),
     Message(&'a str),
 }
 
@@ -600,30 +652,7 @@ pub fn footer_line(term: bool, body: FooterBody) -> Line<'static> {
     ];
     match body {
         FooterBody::Message(msg) => spans.push(Span::raw(format!(" {msg}"))),
-        FooterBody::Hints { term, prefix } => {
-            let hints: Vec<(String, &str)> = if term {
-                vec![
-                    (format!("{prefix} h"), "list"),
-                    (format!("{prefix} c"), "new session"),
-                    (format!("{prefix} 1-9"), "switch"),
-                    (format!("{prefix} x"), "kill"),
-                ]
-            } else {
-                [
-                    ("j/k", "move"),
-                    ("⏎", "attach"),
-                    ("n", "new"),
-                    ("c", "prompt"),
-                    ("p", "comments"),
-                    ("i", "fix CI"),
-                    ("d", "delete"),
-                    ("?", "help"),
-                    (prefix, "prefix"),
-                ]
-                .into_iter()
-                .map(|(k, d)| (k.to_string(), d))
-                .collect()
-            };
+        FooterBody::Hints(hints) => {
             for (key, desc) in hints {
                 spans.push(Span::styled(
                     format!(" {key}"),
@@ -641,7 +670,7 @@ pub fn footer_line(term: bool, body: FooterBody) -> Line<'static> {
     Line::from(spans)
 }
 
-fn cut_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
+pub(crate) fn cut_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
     let mut left = max;
     let mut out = Vec::new();
     for span in spans {
@@ -672,7 +701,7 @@ fn fit_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
     out
 }
 
-fn pad(s: &str, w: usize) -> String {
+pub(crate) fn pad(s: &str, w: usize) -> String {
     format!("{:<w$}", truncate(s, w))
 }
 
@@ -774,16 +803,27 @@ pub(crate) mod tests {
             spinner_frame: 0,
             now: worktrees.first().map_or_else(Utc::now, |wt| wt.updated_at),
             compact: false,
+            filter: Filter::All,
         };
         let mut grid = GridView::new();
         grid.selected = selected;
         draw(&mut grid, &data, (w, h))
     }
 
-    fn draw(grid: &mut GridView, data: &ListData, (w, h): (u16, u16)) -> Terminal<TestBackend> {
+    fn draw(grid: &mut GridView, data: &ListData, size: (u16, u16)) -> Terminal<TestBackend> {
+        let rows = list_rows(data.projects, data.worktrees, data.filter, &HashSet::new());
+        draw_rows(grid, data, &rows, size)
+    }
+
+    fn draw_rows(
+        grid: &mut GridView,
+        data: &ListData,
+        rows: &[ListRow],
+        (w, h): (u16, u16),
+    ) -> Terminal<TestBackend> {
         let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
         terminal
-            .draw(|frame| grid.render(frame, frame.area(), data))
+            .draw(|frame| grid.render(frame, frame.area(), data, rows))
             .unwrap();
         terminal
     }
@@ -917,6 +957,7 @@ pub(crate) mod tests {
             spinner_frame: 0,
             now: t0,
             compact: true,
+            filter: Filter::All,
         };
         let mut grid = GridView::new();
         let terminal = draw(&mut grid, &data, (MIN_LIST_WIDTH, 3));
@@ -951,6 +992,7 @@ pub(crate) mod tests {
             spinner_frame: 0,
             now: wts[0].updated_at,
             compact: false,
+            filter: Filter::All,
         };
         let mut grid = GridView::new();
         grid.selected = 9;
@@ -1147,28 +1189,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn top_bar_hides_zero_counts() {
-        let text = |line: Line| {
-            line.spans
-                .iter()
-                .map(|s| s.content.to_string())
-                .collect::<String>()
-        };
-        let mut wts = vec![wv("p", "a"), wv("p", "b"), wv("p", "c")];
-        assert_eq!(
-            text(top_bar_line(&wts, &HashSet::new(), 0, None, None)),
-            " karazhan   3 worktrees"
-        );
-        wts[0].status = WorktreeStatus::Running;
-        wts[1].pr_status = PrStatus::ChecksFailing;
-        let attention = HashSet::from([wts[2].path.clone()]);
-        assert_eq!(
-            text(top_bar_line(&wts, &attention, 0, Some("scout Wed 09:00"), None)),
-            " karazhan   3 worktrees  ⠋ 1 running  ◆ 1 needs you  ✗ 1 CI failing  ⏱ next scout Wed 09:00"
-        );
-    }
-
-    #[test]
     fn next_automation_is_the_soonest_enabled() {
         let t = |h| {
             chrono::FixedOffset::east_opt(0)
@@ -1207,41 +1227,138 @@ pub(crate) mod tests {
                 .map(|s| s.content.to_string())
                 .collect::<String>()
         };
-        let nav = text(footer_line(
-            false,
-            FooterBody::Hints {
-                term: false,
-                prefix: "^a",
-            },
-        ));
-        assert!(nav.starts_with(" NAV   j/k move"), "{nav}");
-        assert!(
-            nav.contains("⏎ attach") && nav.contains("^a prefix"),
-            "{nav}"
-        );
-        let term = text(footer_line(
-            true,
-            FooterBody::Hints {
-                term: true,
-                prefix: "^a",
-            },
-        ));
-        assert!(term.starts_with(" TERM   ^a h list"), "{term}");
+        let hints = FooterBody::Hints(vec![("j/k".into(), "move"), ("⏎".into(), "attach")]);
         assert_eq!(
-            text(footer_line(false, FooterBody::Message("PR URL copied"))),
-            " NAV   PR URL copied"
+            text(footer_line(false, hints)),
+            " NAV   j/k move  ⏎ attach "
+        );
+        assert_eq!(
+            text(footer_line(true, FooterBody::Message("PR URL copied"))),
+            " TERM   PR URL copied"
+        );
+    }
+
+    fn rows_text(data: &ListData, rows: &[ListRow], selected: usize) -> Vec<String> {
+        let mut grid = GridView::new();
+        grid.selected = selected;
+        buffer_lines(&draw_rows(
+            &mut grid,
+            data,
+            rows,
+            (40, rows.len() as u16 + 1),
+        ))
+    }
+
+    fn sample() -> (Vec<ProjectInfo>, Vec<WorktreeView>) {
+        let running = |p: &str, n: &str| WorktreeView {
+            status: WorktreeStatus::Running,
+            ..wv(p, n)
+        };
+        let failing = |p: &str, n: &str| WorktreeView {
+            pr_status: PrStatus::ChecksFailing,
+            ..wv(p, n)
+        };
+        (
+            projs(&["alpha", "beta", "gamma"]),
+            vec![
+                wv("alpha", "a1"),
+                running("alpha", "a2"),
+                failing("gamma", "g1"),
+                running("gamma", "g2"),
+            ],
+        )
+    }
+
+    #[test]
+    fn rows_group_by_project_and_keep_empty_projects_in_the_full_list() {
+        let (projects, wts) = sample();
+        let rows = list_rows(&projects, &wts, Filter::All, &HashSet::new());
+        let header = |project, count| ListRow::Header {
+            project,
+            count,
+            folded: false,
+        };
+        assert_eq!(
+            rows,
+            [
+                header(0, 2),
+                ListRow::Worktree(0),
+                ListRow::Worktree(1),
+                header(1, 0),
+                ListRow::Empty,
+                header(2, 2),
+                ListRow::Worktree(2),
+                ListRow::Worktree(3),
+            ]
         );
     }
 
     #[test]
-    fn group_by_project_includes_empty_project() {
-        let projects = projs(&["alpha", "beta", "gamma"]);
-        let wts = vec![wv("alpha", "a1"), wv("gamma", "g1"), wv("gamma", "g2")];
-        let groups = group_by_project(&projects, &wts);
-        let sizes: Vec<_> = groups
-            .iter()
-            .map(|g| (g.project.name.as_str(), g.worktrees.len()))
-            .collect();
-        assert_eq!(sizes, [("alpha", 1), ("beta", 0), ("gamma", 2)]);
+    fn filtered_rows_keep_only_matching_worktrees_and_their_projects() {
+        let (projects, wts) = sample();
+        let running = list_rows(&projects, &wts, Filter::Running, &HashSet::new());
+        assert_eq!(
+            selectable_rows(&running),
+            [ListRow::Worktree(1), ListRow::Worktree(3)],
+            "selection indexes map back to the right worktrees"
+        );
+        assert_eq!(running.len(), 4, "alpha and gamma headers only");
+        let failing = list_rows(&projects, &wts, Filter::CiFailing, &HashSet::new());
+        assert_eq!(selectable_rows(&failing), [ListRow::Worktree(2)]);
+        assert!(list_rows(&projects, &[], Filter::Running, &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn folded_project_is_one_selectable_header_with_its_count() {
+        let (projects, wts) = sample();
+        let folded = HashSet::from(["alpha".to_string()]);
+        let rows = list_rows(&projects, &wts, Filter::All, &folded);
+        assert_eq!(
+            selectable_rows(&rows),
+            [
+                ListRow::Header {
+                    project: 0,
+                    count: 2,
+                    folded: true
+                },
+                ListRow::Worktree(2),
+                ListRow::Worktree(3),
+            ]
+        );
+        let data = ListData {
+            projects: &projects,
+            worktrees: &wts,
+            repos: &HashMap::new(),
+            attention: &HashSet::new(),
+            spinner_frame: 0,
+            now: wts[0].updated_at,
+            compact: true,
+            filter: Filter::All,
+        };
+        let lines = rows_text(&data, &rows, 0);
+        assert!(lines[0].starts_with("› ▸ alpha ───"), "{lines:?}");
+        assert!(lines[1].starts_with("▾ beta ───"), "{lines:?}");
+        let lines = rows_text(&data, &rows, 1);
+        assert!(lines[0].starts_with("▸ alpha ───"), "{lines:?}");
+        for line in &lines[..2] {
+            assert_eq!(line.chars().count(), 40, "{line}");
+            assert!(line.ends_with(" 2") || line.ends_with(" 0"), "{line}");
+        }
+    }
+
+    #[test]
+    fn empty_filtered_tab_says_so() {
+        let (projects, _) = sample();
+        let data = ListData {
+            projects: &projects,
+            worktrees: &[],
+            repos: &HashMap::new(),
+            attention: &HashSet::new(),
+            spinner_frame: 0,
+            now: Utc::now(),
+            compact: false,
+            filter: Filter::Running,
+        };
+        assert_eq!(rows_text(&data, &[], 0)[0], " No running worktrees.");
     }
 }

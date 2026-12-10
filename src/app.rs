@@ -11,6 +11,7 @@ use crossterm::terminal::{
 use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Color, Style};
 use ratatui::widgets::{Block, Paragraph};
 use ratatui::{Frame, Terminal};
 use std::collections::{HashMap, HashSet};
@@ -23,9 +24,10 @@ use crate::client::SupervisorClient;
 use crate::commands::{self, CommandId, NewWorktreeModal, Palette, WorktreeChoice};
 use crate::config::Config;
 use crate::ipc::{AutomationView, BuiltinKind, ClientMsg, ProjectInfo, TermCmd, WorktreeView};
-use crate::ui::grid::{self, GridView};
+use crate::ui::grid::{self, GridView, ListRow};
 use crate::ui::keymap::{clamp_selection, Motion};
 use crate::ui::library::{LibraryMode, LibraryView, SelectedPrompt};
+use crate::ui::tabs::{self, Tab, TabCounts};
 use crate::ui::terminal::{grid_areas, key_to_bytes};
 use crate::worktree::WorktreeStatus;
 
@@ -105,13 +107,6 @@ pub enum AppEvent {
     /// A newer release tag exists on GitHub (startup check).
     UpdateAvailable(String),
     Automations(Vec<AutomationView>),
-}
-
-/// Top-level view the application is currently showing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum View {
-    Library,
-    Grid,
 }
 
 /// Grid input sub-mode.
@@ -225,7 +220,7 @@ impl ConfirmNewWorktree {
 
 pub struct App {
     pub running: bool,
-    pub view: View,
+    pub tab: Tab,
     event_rx: mpsc::Receiver<AppEvent>,
     library: LibraryView,
     grid: GridView,
@@ -308,7 +303,7 @@ impl App {
 
         Self {
             running: true,
-            view: View::Library,
+            tab: Tab::Worktrees,
             event_rx,
             library,
             grid: GridView::new(),
@@ -406,38 +401,32 @@ impl App {
 
     fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
-        match self.view {
-            View::Library => self.library.render(frame),
-            View::Grid => {
-                let [top, main, bar] = Layout::vertical([
-                    Constraint::Length(1),
-                    Constraint::Min(0),
-                    Constraint::Length(1),
-                ])
-                .areas(area);
-                let areas = grid_areas(main, self.list_width);
-                let pane_area = areas.pane;
-                let now = Utc::now();
-
-                let next_run = grid::next_automation(&self.automations).and_then(|a| {
-                    a.next_run.map(|t| {
-                        format!(
-                            "{} {}",
-                            a.name,
-                            t.with_timezone(&chrono::Local).format("%a %H:%M")
-                        )
-                    })
-                });
+        let [top, main, bar] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        frame.render_widget(self.tab_bar(top.width as usize), top);
+        frame.render_widget(self.footer(), bar);
+        let areas = grid_areas(main, self.list_width);
+        let now = Utc::now();
+        match self.tab {
+            Tab::Library => {
+                let preview = areas.detail.map_or(areas.pane, |d| d.union(areas.pane));
+                self.library.render_tab(frame, areas.list, preview);
+            }
+            Tab::NeedsYou | Tab::Automations => {
+                let issue = if self.tab == Tab::NeedsYou { 37 } else { 38 };
                 frame.render_widget(
-                    grid::top_bar_line(
-                        &self.worktrees,
-                        &self.attention,
-                        self.spinner_frame,
-                        next_run.as_deref(),
-                        self.update_available.as_deref(),
-                    ),
-                    top,
+                    Paragraph::new(format!(" {} — coming in #{issue}.", self.tab.label()))
+                        .style(Style::default().fg(Color::DarkGray)),
+                    main,
                 );
+            }
+            Tab::Worktrees | Tab::Running | Tab::CiFailing => {
+                let pane_area = areas.pane;
+                let rows = self.rows();
                 self.grid.render(
                     frame,
                     areas.list,
@@ -449,11 +438,11 @@ impl App {
                         spinner_frame: self.spinner_frame,
                         now,
                         compact: areas.detail.is_some(),
+                        filter: self.tab.filter().unwrap_or(grid::Filter::All),
                     },
+                    &rows,
                 );
-                if let (Some(detail), Some(wt)) =
-                    (areas.detail, self.worktrees.get(self.grid.selected))
-                {
+                if let (Some(detail), Some(wt)) = (areas.detail, self.selected_wt()) {
                     let is_root = self.projects.iter().any(|p| p.path == wt.path);
                     frame.render_widget(
                         Paragraph::new(grid::detail_lines(
@@ -484,7 +473,6 @@ impl App {
                         crate::ui::terminal::render_hint(frame, pane_area, &self.prefix_label())
                     }
                 }
-                frame.render_widget(self.footer(), bar);
             }
         }
 
@@ -585,28 +573,129 @@ impl App {
     // Footer
     // -----------------------------------------------------------------------
 
+    fn tab_bar(&self, width: usize) -> ratatui::text::Line<'static> {
+        let next_run = grid::next_automation(&self.automations).and_then(|a| {
+            a.next_run.map(|t| {
+                format!(
+                    "⏱ next {} {}",
+                    a.name,
+                    t.with_timezone(&chrono::Local).format("%a %H:%M")
+                )
+            })
+        });
+        let update = self
+            .update_available
+            .as_ref()
+            .map(|tag| format!("karazhan {tag} available"));
+        let right: Vec<String> = next_run.into_iter().chain(update).collect();
+        let count = |f: grid::Filter| self.worktrees.iter().filter(|w| f.matches(w)).count();
+        let needs_you = self
+            .worktrees
+            .iter()
+            .filter(|w| w.status == WorktreeStatus::NeedsReview || self.attention.contains(&w.path))
+            .count();
+        let counts = TabCounts([
+            self.worktrees.len(),
+            count(grid::Filter::Running),
+            needs_you,
+            count(grid::Filter::CiFailing),
+            self.automations.len(),
+            self.library.prompt_count(),
+        ]);
+        let right = (!right.is_empty()).then(|| right.join(" · "));
+        tabs::tab_bar_line(self.tab, &counts, right.as_deref(), width)
+    }
+
     fn footer(&self) -> ratatui::text::Line<'static> {
-        let input = match self.grid_mode {
-            GridMode::NameInput => Some(format!(
-                "rename worktree: {}█  Enter: save  Esc: cancel",
-                self.prompt_input
-            )),
-            GridMode::PromptInput => Some(format!(
-                "prompt: {}█  Enter: run  Esc: cancel",
-                self.prompt_input
-            )),
-            GridMode::Normal => None,
+        let input = if self.tab == Tab::Library {
+            match self.library.mode {
+                LibraryMode::Filter => Some(format!("filter: {}█  Esc: clear", self.library.input)),
+                LibraryMode::NewPromptProject => {
+                    Some("pick a project for the new prompt  Enter: select  Esc: cancel".into())
+                }
+                LibraryMode::NewPrompt => Some(format!(
+                    "new prompt title: {}█  Enter: confirm  Esc: cancel",
+                    self.library.input
+                )),
+                LibraryMode::Normal => self.library.status.clone(),
+            }
+        } else {
+            match self.grid_mode {
+                GridMode::NameInput => Some(format!(
+                    "rename worktree: {}█  Enter: save  Esc: cancel",
+                    self.prompt_input
+                )),
+                GridMode::PromptInput => Some(format!(
+                    "prompt: {}█  Enter: run  Esc: cancel",
+                    self.prompt_input
+                )),
+                GridMode::Normal => None,
+            }
         };
-        let prefix = self.prefix_label();
         let term = self.focus == Focus::Term;
         let body = match input.as_deref().or(self.status_message.as_deref()) {
             Some(msg) => grid::FooterBody::Message(msg),
-            None => grid::FooterBody::Hints {
-                term,
-                prefix: &prefix,
-            },
+            None => grid::FooterBody::Hints(tabs::hints(self.tab, term, &self.prefix_label())),
         };
         grid::footer_line(term, body)
+    }
+
+    fn list_tab(&self) -> bool {
+        self.tab.filter().is_some()
+    }
+
+    fn rows(&self) -> Vec<ListRow> {
+        self.tab.filter().map_or_else(Vec::new, |f| {
+            grid::list_rows(&self.projects, &self.worktrees, f, &self.grid.folded)
+        })
+    }
+
+    fn selected_row(&self) -> Option<ListRow> {
+        grid::selectable_rows(&self.rows())
+            .get(self.grid.selected)
+            .copied()
+    }
+
+    fn selected_wt(&self) -> Option<&WorktreeView> {
+        match self.selected_row()? {
+            ListRow::Worktree(i) => self.worktrees.get(i),
+            _ => None,
+        }
+    }
+
+    fn set_tab(&mut self, tab: Tab) {
+        let path = self.selected_wt().map(|w| w.path.clone());
+        self.tab = tab;
+        self.focus = Focus::Nav;
+        self.grid.selected = grid::selectable_rows(&self.rows())
+            .iter()
+            .position(|r| matches!(r, ListRow::Worktree(i) if Some(&self.worktrees[*i].path) == path.as_ref()))
+            .unwrap_or(0);
+    }
+
+    fn show_worktrees(&mut self) {
+        if !self.list_tab() {
+            self.set_tab(Tab::Worktrees);
+        }
+    }
+
+    fn toggle_fold(&mut self) {
+        let project = match self.selected_row() {
+            Some(ListRow::Worktree(i)) => self.worktrees[i].project.clone(),
+            Some(ListRow::Header { project, .. }) => self.projects[project].name.clone(),
+            _ => return,
+        };
+        if !self.grid.folded.remove(&project) {
+            self.grid.folded.insert(project.clone());
+        }
+        self.grid.selected = grid::selectable_rows(&self.rows())
+            .iter()
+            .position(|r| match *r {
+                ListRow::Header { project: p, .. } => self.projects[p].name == project,
+                ListRow::Worktree(i) => self.worktrees[i].project == project,
+                ListRow::Empty => false,
+            })
+            .unwrap_or(0);
     }
 
     // -----------------------------------------------------------------------
@@ -621,7 +710,7 @@ impl App {
         if let Event::Key(key) = event {
             // A focused terminal routes every key itself, ahead of Ctrl-C, so
             // Ctrl-C reaches the shell instead of quitting.
-            if self.view == View::Grid && self.focus == Focus::Term {
+            if self.list_tab() && self.focus == Focus::Term {
                 let action = route_key(self.focus, &mut self.prefix_pending, key, self.prefix);
                 self.handle_key_action(action).await;
                 return;
@@ -692,7 +781,7 @@ impl App {
                                 })
                                 .await;
                             self.set_status("creating worktree…");
-                            self.view = View::Grid;
+                            self.show_worktrees();
                         }
                     }
                     KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
@@ -729,14 +818,15 @@ impl App {
                     self.library.mode != LibraryMode::Normal || self.grid_mode != GridMode::Normal;
                 if !in_input {
                     self.prefix_pending = false;
-                    self.palette = Some(commands::Palette::open(self.view == View::Grid));
+                    self.palette = Some(commands::Palette::open(self.tab != Tab::Library));
                     return;
                 }
             }
 
-            match self.view {
-                View::Library => self.handle_library_key(code, modifiers).await,
-                View::Grid => self.handle_grid_key(code, modifiers).await,
+            if self.tab == Tab::Library {
+                self.handle_library_key(code, modifiers).await;
+            } else {
+                self.handle_grid_key(code, modifiers).await;
             }
         }
     }
@@ -964,10 +1054,7 @@ impl App {
     /// new command into the palette.
     async fn execute_command(&mut self, id: CommandId) {
         match id {
-            CommandId::SwitchView => match self.view {
-                View::Library => self.enter_grid_view(),
-                View::Grid => self.view = View::Library,
-            },
+            CommandId::SwitchView => self.set_tab(self.tab.next()),
             CommandId::ToggleHelp => {
                 self.show_help = !self.show_help;
             }
@@ -981,11 +1068,11 @@ impl App {
                 self.running = false;
             }
             CommandId::NewPrompt => {
-                self.view = View::Library;
+                self.set_tab(Tab::Library);
                 self.library.enter_new_prompt();
             }
             CommandId::EditPrompt => {
-                if self.view == View::Library {
+                if self.tab == Tab::Library {
                     match self.library.selected_prompt_path() {
                         Some(path) => self.pending_edit = Some(path),
                         None => self.library.status = Some("no prompt selected".to_string()),
@@ -995,7 +1082,7 @@ impl App {
                 }
             }
             CommandId::FilterPrompts => {
-                self.view = View::Library;
+                self.set_tab(Tab::Library);
                 self.library.enter_filter();
             }
             CommandId::RefreshWorktrees => {
@@ -1003,7 +1090,7 @@ impl App {
                 self.set_status("refreshing…");
             }
             CommandId::RefreshPrompts => {
-                self.view = View::Library;
+                self.set_tab(Tab::Library);
                 let before = self.library.prompt_count();
                 self.library.reload_keep_selection();
                 let after = self.library.prompt_count();
@@ -1024,7 +1111,7 @@ impl App {
                 self.library.status = Some(msg);
             }
             CommandId::RunCustomPrompt => {
-                self.view = View::Grid;
+                self.show_worktrees();
                 if self.selected_worktree_path().is_some() {
                     self.grid_mode = GridMode::PromptInput;
                     self.prompt_input.clear();
@@ -1033,23 +1120,23 @@ impl App {
                 }
             }
             CommandId::AddressPrComments => {
-                self.view = View::Grid;
+                self.show_worktrees();
                 self.send_run_builtin(BuiltinKind::AddressPrComments).await;
             }
             CommandId::CheckCi => {
-                self.view = View::Grid;
+                self.show_worktrees();
                 self.send_run_builtin(BuiltinKind::CheckCi).await;
             }
             CommandId::ResumeSession => {
-                self.view = View::Grid;
+                self.show_worktrees();
                 self.send_resume_session().await;
             }
             CommandId::ToggleAutoContinue => {
-                self.view = View::Grid;
+                self.show_worktrees();
                 self.send_toggle_auto_continue().await;
             }
             CommandId::NewWorktree => {
-                self.view = View::Grid;
+                self.show_worktrees();
                 if self.projects.is_empty() {
                     self.set_status("add a project first (A)");
                 } else {
@@ -1073,7 +1160,7 @@ impl App {
                 self.add_project_input = Some(cwd);
             }
             CommandId::RenameWorktree => {
-                self.view = View::Grid;
+                self.show_worktrees();
                 if self.selected_worktree_path().is_some() {
                     self.grid_mode = GridMode::NameInput;
                     self.prompt_input.clear();
@@ -1082,8 +1169,8 @@ impl App {
                 }
             }
             CommandId::DeleteWorktree => {
-                self.view = View::Grid;
-                if let Some(wt) = self.worktrees.get(self.grid.selected) {
+                self.show_worktrees();
+                if let Some(wt) = self.selected_wt() {
                     self.pending_delete = Some(DeleteTarget {
                         path: wt.path.clone(),
                         name: wt.name.clone(),
@@ -1093,8 +1180,8 @@ impl App {
                 }
             }
             CommandId::OpenPr => {
-                self.view = View::Grid;
-                match self.worktrees.get(self.grid.selected) {
+                self.show_worktrees();
+                match self.selected_wt() {
                     None => self.set_status("no worktree selected"),
                     Some(wt) => match &wt.pr_url {
                         None => self.set_status("no PR for this worktree"),
@@ -1108,8 +1195,8 @@ impl App {
                 }
             }
             CommandId::CopyPrUrl => {
-                self.view = View::Grid;
-                match self.worktrees.get(self.grid.selected) {
+                self.show_worktrees();
+                match self.selected_wt() {
                     None => self.set_status("no worktree selected"),
                     Some(wt) => match wt.pr_url.clone() {
                         None => self.set_status("no PR for this worktree"),
@@ -1129,8 +1216,8 @@ impl App {
                 }
             }
             CommandId::CopyPrUrlWithTitle => {
-                self.view = View::Grid;
-                match self.worktrees.get(self.grid.selected) {
+                self.show_worktrees();
+                match self.selected_wt() {
                     None => self.set_status("no worktree selected"),
                     Some(wt) => match wt.pr_url.clone() {
                         None => self.set_status("no PR for this worktree"),
@@ -1151,16 +1238,16 @@ impl App {
                 }
             }
             CommandId::WidenDetail => {
-                self.view = View::Grid;
+                self.show_worktrees();
                 self.adjust_list_width(-5);
             }
             CommandId::NarrowDetail => {
-                self.view = View::Grid;
+                self.show_worktrees();
                 self.adjust_list_width(5);
             }
             CommandId::CopyResumeCommand => {
-                self.view = View::Grid;
-                match self.worktrees.get(self.grid.selected) {
+                self.show_worktrees();
+                match self.selected_wt() {
                     None => self.set_status("no worktree selected"),
                     Some(wt) => {
                         let path = wt.path.display().to_string();
@@ -1197,9 +1284,7 @@ impl App {
 
     /// Filesystem path of the currently selected worktree, if any.
     fn selected_worktree_path(&self) -> Option<PathBuf> {
-        self.worktrees
-            .get(self.grid.selected)
-            .map(|wt| wt.path.clone())
+        self.selected_wt().map(|wt| wt.path.clone())
     }
 
     // -----------------------------------------------------------------------
@@ -1213,6 +1298,10 @@ impl App {
 
         if code == KeyCode::Tab {
             self.execute_command(CommandId::SwitchView).await;
+            return;
+        }
+        if code == KeyCode::BackTab {
+            self.set_tab(self.tab.prev());
             return;
         }
 
@@ -1327,8 +1416,16 @@ impl App {
             self.execute_command(CommandId::SwitchView).await;
             return;
         }
+        if code == KeyCode::BackTab {
+            self.set_tab(self.tab.prev());
+            return;
+        }
 
-        let total = self.worktrees.len();
+        if !self.list_tab() && !matches!(code, KeyCode::Char('q' | 'Q' | 'A' | 'r')) {
+            return;
+        }
+
+        let total = grid::selectable_rows(&self.rows()).len();
 
         match code {
             KeyCode::Char(ch @ '0'..='9') => {
@@ -1355,6 +1452,11 @@ impl App {
             KeyCode::Char('r') => {
                 self.grid.clear_pending_count();
                 self.execute_command(CommandId::RefreshWorktrees).await;
+            }
+
+            KeyCode::Char('z') => {
+                self.grid.clear_pending_count();
+                self.toggle_fold();
             }
 
             KeyCode::Char('c') => {
@@ -1522,7 +1624,7 @@ impl App {
     /// for it) or to the active text input; anywhere else it is dropped, so
     /// pasted text never runs grid or library commands.
     async fn handle_paste(&mut self, text: String) {
-        if self.view == View::Grid && self.focus == Focus::Term {
+        if self.list_tab() && self.focus == Focus::Term {
             let text = text.replace("\r\n", "\n").replace('\n', "\r");
             let bracketed = self
                 .term
@@ -1548,7 +1650,7 @@ impl App {
                 let key = KeyEvent::new(code, KeyModifiers::NONE);
                 Box::pin(self.handle_crossterm_event(Event::Key(key))).await;
             }
-        } else if self.view == View::Grid
+        } else if self.list_tab()
             && matches!(self.grid_mode, GridMode::PromptInput | GridMode::NameInput)
         {
             self.prompt_input.push_str(&text);
@@ -1560,7 +1662,7 @@ impl App {
         self.add_project_input.is_some()
             || self.palette.is_some()
             || self.new_worktree.is_some()
-            || (self.view == View::Library
+            || (self.tab == Tab::Library
                 && matches!(
                     self.library.mode,
                     LibraryMode::Filter | LibraryMode::NewPrompt
@@ -1587,7 +1689,7 @@ impl App {
         }
         let desired = self
             .selected_worktree_path()
-            .filter(|_| self.view == View::Grid)
+            .filter(|_| self.list_tab())
             .and_then(|path| {
                 let slots = self.term_slots.get(&path)?;
                 let slot = self
@@ -1628,7 +1730,7 @@ impl App {
     // -----------------------------------------------------------------------
 
     async fn send_run_prompt(&mut self, prompt: String) {
-        let Some(wt) = self.worktrees.get(self.grid.selected) else {
+        let Some(wt) = self.selected_wt() else {
             return;
         };
         let worktree_path = wt.path.clone();
@@ -1641,7 +1743,7 @@ impl App {
     }
 
     async fn send_run_builtin(&mut self, kind: BuiltinKind) {
-        let Some(wt) = self.worktrees.get(self.grid.selected) else {
+        let Some(wt) = self.selected_wt() else {
             return;
         };
         let worktree_path = wt.path.clone();
@@ -1655,7 +1757,7 @@ impl App {
 
     /// Ask the daemon to resume the selected worktree's session (`R`).
     async fn send_resume_session(&mut self) {
-        let Some(wt) = self.worktrees.get(self.grid.selected) else {
+        let Some(wt) = self.selected_wt() else {
             return;
         };
         let worktree_path = wt.path.clone();
@@ -1684,7 +1786,7 @@ impl App {
     }
 
     async fn send_set_worktree_name(&mut self, name: String) {
-        let Some(wt) = self.worktrees.get(self.grid.selected) else {
+        let Some(wt) = self.selected_wt() else {
             return;
         };
         let worktree_path = wt.path.clone();
@@ -1697,7 +1799,7 @@ impl App {
     }
 
     async fn send_toggle_auto_continue(&mut self) {
-        let Some(wt) = self.worktrees.get(self.grid.selected) else {
+        let Some(wt) = self.selected_wt() else {
             return;
         };
         let worktree_path = wt.path.clone();
@@ -1738,7 +1840,8 @@ impl App {
                 // project list (reads <project>/.karazhan/prompts/ per project).
                 self.library.set_projects(&self.projects);
                 self.worktrees = worktrees;
-                self.grid.selected = clamp_selection(self.grid.selected, self.worktrees.len());
+                let total = grid::selectable_rows(&self.rows()).len();
+                self.grid.selected = clamp_selection(self.grid.selected, total);
             }
             AppEvent::WorktreeStatusChanged {
                 worktree_path,
@@ -1808,7 +1911,7 @@ impl App {
                     Some(_) => {}
                     // Focus the new session unless an overlay or input owns keys.
                     None => {
-                        let busy = self.view != View::Grid
+                        let busy = !self.list_tab()
                             || self.grid_mode != GridMode::Normal
                             || self.show_help
                             || self.palette.is_some()
@@ -1893,11 +1996,6 @@ impl App {
         self.attached = None;
         self.term = None;
     }
-
-    fn enter_grid_view(&mut self) {
-        self.view = View::Grid;
-        tracing::info!("entered grid view ({} worktrees)", self.worktrees.len());
-    }
 }
 
 #[cfg(test)]
@@ -1921,7 +2019,7 @@ mod tests {
         let (client, rx) = SupervisorClient::test_pair();
         let (_tx, event_rx) = mpsc::channel(1);
         let mut app = App::new(event_rx, Config::default(), client);
-        app.view = View::Grid;
+        app.tab = Tab::Worktrees;
         (app, rx)
     }
 
@@ -2035,6 +2133,7 @@ mod tests {
         let (mut app, rx) = grid_app();
         let wt = crate::ui::grid::tests::wv("p", "a");
         let path = wt.path.clone();
+        app.projects = crate::ui::grid::tests::projs(&["p"]);
         app.worktrees = vec![wt];
         (app, rx, path)
     }
@@ -2346,7 +2445,7 @@ mod tests {
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let lines = crate::ui::grid::tests::buffer_lines(&terminal);
         assert!(
-            lines[0].starts_with(" karazhan   2 worktrees  ⠋ 1 running"),
+            lines[0].starts_with(" karazhan   Worktrees 2   Running 1   Needs you 0"),
             "{lines:#?}"
         );
         assert!(lines[1].starts_with("▾ core ───"), "{lines:#?}");
@@ -2373,6 +2472,157 @@ mod tests {
         );
         assert_eq!(lines[5].chars().nth(32), Some('╭'), "pane under the strip");
         assert_eq!(app.pane_inner, (4, 86));
+    }
+
+    fn press(code: KeyCode) -> Event {
+        Event::Key(key(code))
+    }
+
+    fn tabs_app() -> (App, mpsc::Receiver<ClientMsg>) {
+        use crate::ui::grid::tests::{projs, wv};
+        let (mut app, rx) = grid_app();
+        app.projects = projs(&["alpha", "beta"]);
+        let running = |p: &str, n: &str| WorktreeView {
+            status: WorktreeStatus::Running,
+            ..wv(p, n)
+        };
+        app.worktrees = vec![
+            wv("alpha", "a1"),
+            running("alpha", "a2"),
+            wv("beta", "b1"),
+            running("beta", "b2"),
+        ];
+        (app, rx)
+    }
+
+    fn selected_name(app: &App) -> Option<&str> {
+        app.selected_wt().map(|w| w.name.as_str())
+    }
+
+    #[tokio::test]
+    async fn tab_and_shift_tab_cycle_the_tabs() {
+        let (mut app, _rx) = tabs_app();
+        assert_eq!(app.tab, Tab::Worktrees);
+        for want in [
+            Tab::Running,
+            Tab::NeedsYou,
+            Tab::CiFailing,
+            Tab::Automations,
+            Tab::Library,
+            Tab::Worktrees,
+        ] {
+            app.handle_crossterm_event(press(KeyCode::Tab)).await;
+            assert_eq!(app.tab, want);
+        }
+        app.handle_crossterm_event(press(KeyCode::BackTab)).await;
+        assert_eq!(app.tab, Tab::Library);
+        app.handle_crossterm_event(press(KeyCode::BackTab)).await;
+        assert_eq!(app.tab, Tab::Automations);
+    }
+
+    #[tokio::test]
+    async fn running_tab_selection_maps_to_the_right_worktree() {
+        let (mut app, _rx) = tabs_app();
+        app.handle_crossterm_event(press(KeyCode::Char('j'))).await;
+        assert_eq!(selected_name(&app), Some("a2"));
+        app.handle_crossterm_event(press(KeyCode::Tab)).await;
+        assert_eq!(
+            selected_name(&app),
+            Some("a2"),
+            "the selection follows the worktree"
+        );
+        app.handle_crossterm_event(press(KeyCode::Char('j'))).await;
+        assert_eq!(selected_name(&app), Some("b2"));
+        app.handle_crossterm_event(press(KeyCode::Char('j'))).await;
+        assert_eq!(selected_name(&app), Some("b2"), "only running worktrees");
+        app.handle_crossterm_event(press(KeyCode::Char('d'))).await;
+        assert_eq!(
+            app.pending_delete.as_ref().map(|t| t.name.as_str()),
+            Some("b2")
+        );
+        app.pending_delete = None;
+
+        app.handle_crossterm_event(press(KeyCode::Tab)).await;
+        assert_eq!(app.tab, Tab::NeedsYou);
+        assert_eq!(selected_name(&app), None, "placeholder tabs select nothing");
+        app.handle_crossterm_event(press(KeyCode::Char('d'))).await;
+        assert!(app.pending_delete.is_none());
+    }
+
+    #[tokio::test]
+    async fn z_folds_and_unfolds_the_selected_project() {
+        let (mut app, _rx) = tabs_app();
+        app.handle_crossterm_event(press(KeyCode::Char('z'))).await;
+        assert!(app.grid.folded.contains("alpha"));
+        assert_eq!(
+            app.selected_row(),
+            Some(ListRow::Header {
+                project: 0,
+                count: 2,
+                folded: true
+            })
+        );
+        app.handle_crossterm_event(press(KeyCode::Char('j'))).await;
+        assert_eq!(
+            selected_name(&app),
+            Some("b1"),
+            "folded worktrees are skipped"
+        );
+        app.handle_crossterm_event(press(KeyCode::Char('k'))).await;
+        app.handle_crossterm_event(press(KeyCode::Char('z'))).await;
+        assert!(app.grid.folded.is_empty());
+        assert_eq!(selected_name(&app), Some("a1"));
+    }
+
+    #[tokio::test]
+    async fn library_tab_keeps_its_keys_and_renders_a_preview() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let (_dir, info) = crate::ui::library::tests::project_with("core", &["fix-ci", "scout"]);
+        let (mut app, _rx) = grid_app();
+        app.handle_app_event(AppEvent::Snapshot {
+            projects: vec![info],
+            worktrees: vec![],
+        });
+        app.set_tab(Tab::Library);
+        app.handle_crossterm_event(press(KeyCode::Char('j'))).await;
+        assert_eq!(app.library.selected_prompt().unwrap().slug, "scout");
+        app.handle_crossterm_event(press(KeyCode::Char('/'))).await;
+        assert_eq!(app.library.mode, LibraryMode::Filter);
+        app.handle_crossterm_event(press(KeyCode::Esc)).await;
+        assert_eq!(app.library.mode, LibraryMode::Normal);
+
+        let mut terminal = Terminal::new(TestBackend::new(150, 14)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let lines = crate::ui::grid::tests::buffer_lines(&terminal);
+        assert!(lines[0].contains(" Library 2"), "{lines:#?}");
+        assert!(lines[1].starts_with("/ filter"), "{lines:#?}");
+        assert!(lines[2].starts_with("▾ core ───"), "{lines:#?}");
+        assert!(lines[4].starts_with("› scout "), "{lines:#?}");
+        assert!(lines[1].contains("scout.md"), "preview title: {lines:#?}");
+        assert!(
+            lines.iter().any(|l| l.contains("body of scout")),
+            "{lines:#?}"
+        );
+        assert!(lines[12].contains("⏎ new worktree · e edit"), "{lines:#?}");
+        assert!(lines[13].contains("/ filter"), "library hints: {lines:#?}");
+    }
+
+    #[test]
+    fn running_tab_renders_in_the_compact_layout() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let (mut app, _rx) = tabs_app();
+        app.set_tab(Tab::Running);
+        let mut terminal = Terminal::new(TestBackend::new(120, 8)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let lines = crate::ui::grid::tests::buffer_lines(&terminal);
+        assert!(lines[1].starts_with("▾ alpha ───"), "{lines:#?}");
+        assert!(lines[2].starts_with("› ⠋ a2 "), "{lines:#?}");
+        assert!(lines[3].starts_with("▾ beta ───"), "{lines:#?}");
+        assert!(lines[4].starts_with("  ⠋ b2 "), "{lines:#?}");
+        assert!(
+            lines[1].contains("⠋ a2  running"),
+            "detail strip: {lines:#?}"
+        );
     }
 
     #[tokio::test]

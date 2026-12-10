@@ -54,12 +54,7 @@ fn help_lines(prefix: &str) -> Vec<Line<'static>> {
         // ── Global ──────────────────────────────────────────────────────────
         Line::from(Span::styled("Global", header)),
         Line::from(""),
-        kv(
-            "Tab     ",
-            "switch between Library and Grid view",
-            key,
-            desc,
-        ),
+        kv("Tab     ", "next tab (Shift-Tab: previous)", key, desc),
         kv("?       ", "toggle this help overlay", key, desc),
         kv("C-p     ", "open command palette", key, desc),
         kv("A       ", "add project (register a git repo)", key, desc),
@@ -72,7 +67,7 @@ fn help_lines(prefix: &str) -> Vec<Line<'static>> {
         ),
         Line::from(""),
         // ── Library view ────────────────────────────────────────────────────
-        Line::from(Span::styled("Library view", header)),
+        Line::from(Span::styled("Library tab", header)),
         Line::from(""),
         kv("j / ↓   ", "move selection down", key, desc),
         kv("k / ↑   ", "move selection up", key, desc),
@@ -97,12 +92,16 @@ fn help_lines(prefix: &str) -> Vec<Line<'static>> {
         )),
         Line::from(""),
         // ── Grid view ───────────────────────────────────────────────────────
-        Line::from(Span::styled("Grid view", header)),
+        Line::from(Span::styled(
+            "Worktrees / Running / CI failing tabs",
+            header,
+        )),
         Line::from(""),
         kv("j / ↓   ", "move selection down", key, desc),
         kv("k / ↑   ", "move selection up", key, desc),
         kv("g       ", "jump to first worktree", key, desc),
         kv("G       ", "jump to last worktree", key, desc),
+        kv("z       ", "fold / unfold the selected project", key, desc),
         kv(
             "<n>G    ",
             "jump to worktree at index n (e.g. 3G)",

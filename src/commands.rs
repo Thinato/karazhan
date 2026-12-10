@@ -23,7 +23,7 @@
 /// One variant per actionable command.  Cursor movement is excluded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandId {
-    /// Toggle between the Library and Grid views (same as `Tab`).
+    /// Move to the next tab (same as `Tab`).
     SwitchView,
     /// Toggle the help overlay (same as `?`).
     ToggleHelp,
@@ -111,8 +111,8 @@ pub struct CommandSpec {
 pub const ALL_COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         id: CommandId::SwitchView,
-        title: "Switch View",
-        description: "Toggle between Library and Grid",
+        title: "Next Tab",
+        description: "Move to the next tab (Shift-Tab: previous)",
         keybind: "Tab",
         context: CommandContext::Global,
     },

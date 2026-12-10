@@ -3,6 +3,7 @@ pub mod help;
 pub mod keymap;
 pub mod library;
 pub mod palette;
+pub mod tabs;
 pub mod terminal;
 
 /// Braille spinner glyph for an animation frame counter (advanced once per UI
