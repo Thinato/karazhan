@@ -2,7 +2,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
-    layout::{Alignment, Rect},
+    layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     widgets::{Block, BorderType, Borders, Paragraph, Wrap},
     Frame,
@@ -13,8 +13,39 @@ use tui_term::widget::PseudoTerminal;
 use crate::ui::grid::MIN_LIST_WIDTH;
 
 const MIN_PANE_WIDTH: u16 = 30;
+pub const COMPACT_BELOW: u16 = 150;
+const DETAIL_H: u16 = 4;
 
-pub fn split_list_pane(area: Rect, list_w: u16) -> (Rect, Rect) {
+pub struct GridAreas {
+    pub list: Rect,
+    pub detail: Option<Rect>,
+    pub pane: Rect,
+}
+
+pub fn grid_areas(main: Rect, list_w: u16) -> GridAreas {
+    if main.width >= COMPACT_BELOW {
+        let (list, pane) = split_list_pane(main, list_w);
+        return GridAreas {
+            list,
+            detail: None,
+            pane,
+        };
+    }
+    let (list, right) = split_list_pane(main, MIN_LIST_WIDTH);
+    let [detail, pane] =
+        Layout::vertical([Constraint::Length(DETAIL_H), Constraint::Min(0)]).areas(right);
+    GridAreas {
+        list,
+        detail: Some(Rect {
+            x: detail.x + 1,
+            width: detail.width.saturating_sub(1),
+            ..detail
+        }),
+        pane,
+    }
+}
+
+fn split_list_pane(area: Rect, list_w: u16) -> (Rect, Rect) {
     let list_w = list_w
         .min(area.width.saturating_sub(MIN_PANE_WIDTH + 1))
         .max(MIN_LIST_WIDTH)
@@ -212,6 +243,19 @@ mod tests {
         assert_eq!(split(80, 70), (49, 30), "the pane keeps 30 columns");
         assert_eq!(split(50, 70), (31, 18), "the list keeps 31 columns");
         assert_eq!(split(20, 70), (20, 0));
+    }
+
+    #[test]
+    fn layout_turns_compact_below_150_columns() {
+        let wide = grid_areas(Rect::new(0, 1, 150, 30), 70);
+        assert_eq!(wide.list, Rect::new(0, 1, 70, 30));
+        assert_eq!(wide.detail, None);
+        assert_eq!(wide.pane, Rect::new(71, 1, 79, 30));
+
+        let compact = grid_areas(Rect::new(0, 1, 149, 30), 70);
+        assert_eq!(compact.list, Rect::new(0, 1, 31, 30));
+        assert_eq!(compact.detail, Some(Rect::new(33, 1, 116, 4)));
+        assert_eq!(compact.pane, Rect::new(32, 5, 117, 26));
     }
 
     #[test]

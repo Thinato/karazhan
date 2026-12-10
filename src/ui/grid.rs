@@ -25,6 +25,7 @@ const FOLDER_W: usize = 10;
 const PR_W: usize = 8;
 const BADGE_W: usize = 4;
 const AGE_W: usize = 4;
+const TREE_NAME_W: usize = 22;
 
 pub struct ListData<'a> {
     pub projects: &'a [ProjectInfo],
@@ -33,12 +34,14 @@ pub struct ListData<'a> {
     pub attention: &'a HashSet<PathBuf>,
     pub spinner_frame: usize,
     pub now: DateTime<Utc>,
+    pub compact: bool,
 }
 
 pub struct GridView {
     pub selected: usize,
     /// Digit prefix accumulated while the user types a count before `G`.
     pub pending_count: Option<usize>,
+    pub scroll: usize,
 }
 
 impl GridView {
@@ -46,6 +49,7 @@ impl GridView {
         Self {
             selected: 0,
             pending_count: None,
+            scroll: 0,
         }
     }
 
@@ -69,16 +73,16 @@ impl GridView {
         self.pending_count = None;
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect, data: &ListData) {
+    pub fn render(&mut self, frame: &mut Frame, area: Rect, data: &ListData) {
         if data.projects.is_empty() {
             let msg = Paragraph::new(" No worktrees found.  Add a project with `A`.")
                 .style(Style::default().fg(Color::DarkGray));
             frame.render_widget(msg, area);
             return;
         }
-        let (lines, selected_end) = list_lines(data, self.selected, area.width as usize);
-        let scroll = (selected_end + 1).saturating_sub(area.height as usize);
-        frame.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), area);
+        let (lines, selected) = list_lines(data, self.selected, area.width as usize);
+        self.scroll = scroll_offset(self.scroll, selected, lines.len(), area.height as usize);
+        frame.render_widget(Paragraph::new(lines).scroll((self.scroll as u16, 0)), area);
     }
 }
 
@@ -86,6 +90,19 @@ impl Default for GridView {
     fn default() -> Self {
         Self::new()
     }
+}
+
+pub fn scroll_offset(
+    prev: usize,
+    (start, end): (usize, usize),
+    total: usize,
+    height: usize,
+) -> usize {
+    if height == 0 {
+        return 0;
+    }
+    let offset = prev.min(total.saturating_sub(height)).min(start);
+    offset.max((end + 1).saturating_sub(height))
 }
 
 pub fn move_in_list(selected: usize, total: usize, motion: Motion) -> usize {
@@ -123,15 +140,21 @@ pub fn group_by_project<'a>(
         .collect()
 }
 
-pub fn list_lines(data: &ListData, selected: usize, width: usize) -> (Vec<Line<'static>>, usize) {
+pub fn list_lines(
+    data: &ListData,
+    selected: usize,
+    width: usize,
+) -> (Vec<Line<'static>>, (usize, usize)) {
     let mut lines = Vec::new();
-    let mut selected_end = 0;
+    let mut selected_lines = (0, 0);
     let mut flat = 0;
     for group in group_by_project(data.projects, data.worktrees) {
+        let header = lines.len();
         let repo = data
             .repos
             .get(&group.project.path)
-            .and_then(|r| r.as_deref());
+            .and_then(|r| r.as_deref())
+            .filter(|_| !data.compact);
         lines.push(header_line(
             &group.project.name,
             repo,
@@ -144,8 +167,9 @@ pub fn list_lines(data: &ListData, selected: usize, width: usize) -> (Vec<Line<'
                 Style::default().fg(Color::DarkGray),
             ));
         }
-        for wt in group.worktrees {
+        for (local, wt) in group.worktrees.into_iter().enumerate() {
             let is_selected = flat == selected;
+            let start = if local == 0 { header } else { lines.len() };
             let row = Row {
                 wt,
                 is_root: wt.path == group.project.path,
@@ -154,14 +178,18 @@ pub fn list_lines(data: &ListData, selected: usize, width: usize) -> (Vec<Line<'
                 spinner_frame: data.spinner_frame,
                 now: data.now,
             };
-            lines.extend(row.lines(width));
+            if data.compact {
+                lines.push(row.tree_line(width));
+            } else {
+                lines.extend(row.lines(width));
+            }
             if is_selected {
-                selected_end = lines.len() - 1;
+                selected_lines = (start, lines.len() - 1);
             }
             flat += 1;
         }
     }
-    (lines, selected_end)
+    (lines, selected_lines)
 }
 
 fn header_line(name: &str, repo: Option<&str>, count: usize, width: usize) -> Line<'static> {
@@ -203,19 +231,24 @@ struct Row<'a> {
 }
 
 impl Row<'_> {
-    fn lines(&self, width: usize) -> Vec<Line<'static>> {
-        let wt = self.wt;
-        let base = if self.selected {
+    fn base(&self) -> Style {
+        if self.selected {
             Style::default().bg(Color::DarkGray)
         } else {
             Style::default()
-        };
-        let dim = base.fg(if self.selected {
+        }
+    }
+
+    fn dim(&self) -> Style {
+        self.base().fg(if self.selected {
             Color::Gray
         } else {
             Color::DarkGray
-        });
+        })
+    }
 
+    fn lead(&self, name_w: usize) -> Vec<Span<'static>> {
+        let base = self.base();
         let marker = if self.attention {
             Span::styled(
                 "◆",
@@ -226,12 +259,50 @@ impl Row<'_> {
         } else {
             Span::styled(" ", base)
         };
-        let (glyph, glyph_color) = row_glyph(wt, self.spinner_frame);
+        let (glyph, glyph_color) = row_glyph(self.wt, self.spinner_frame);
         let name_style = if self.selected {
             base.fg(Color::White).add_modifier(Modifier::BOLD)
         } else {
             base
         };
+        vec![
+            marker,
+            Span::styled(" ", base),
+            Span::styled(format!("{glyph} "), base.fg(glyph_color)),
+            Span::styled(pad(&self.wt.name, name_w), name_style),
+        ]
+    }
+
+    fn tree_line(&self, width: usize) -> Line<'static> {
+        let wt = self.wt;
+        let base = self.base();
+        let tail = match wt.unresolved_comments {
+            Some(n) if n > 0 => Span::styled(
+                format!(" {:>AGE_W$}", format!("!{n}")),
+                base.fg(Color::LightRed).add_modifier(Modifier::BOLD),
+            ),
+            _ => Span::styled(
+                format!(
+                    " {:>AGE_W$}",
+                    format_age((self.now - wt.updated_at).num_seconds())
+                ),
+                self.dim(),
+            ),
+        };
+        let mut spans = cut_spans(self.lead(TREE_NAME_W), width.saturating_sub(AGE_W + 1));
+        let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+        spans.push(Span::styled(
+            " ".repeat(width.saturating_sub(used + AGE_W + 1)),
+            base,
+        ));
+        spans.push(tail);
+        Line::from(cut_spans(spans, width))
+    }
+
+    fn lines(&self, width: usize) -> Vec<Line<'static>> {
+        let wt = self.wt;
+        let base = self.base();
+        let dim = self.dim();
         let (folder, pr, pr_style) = if self.is_root {
             ("root".to_string(), wt.branch.clone(), base)
         } else {
@@ -249,11 +320,8 @@ impl Row<'_> {
             _ => String::new(),
         };
 
-        let mut spans = vec![
-            marker,
-            Span::styled(" ", base),
-            Span::styled(format!("{glyph} "), base.fg(glyph_color)),
-            Span::styled(pad(&wt.name, NAME_W), name_style),
+        let mut spans = self.lead(NAME_W);
+        spans.extend([
             Span::styled(" ", base),
             Span::styled(pad(&folder, FOLDER_W), dim),
             Span::styled(" ", base),
@@ -264,7 +332,7 @@ impl Row<'_> {
                 pad(&badge, BADGE_W),
                 base.fg(Color::LightRed).add_modifier(Modifier::BOLD),
             ),
-        ];
+        ]);
         spans = cut_spans(spans, width.saturating_sub(AGE_W + 1));
         let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
         let age = format!(
@@ -304,6 +372,113 @@ fn row_glyph(wt: &WorktreeView, spinner_frame: usize) -> (char, Color) {
 fn is_automation(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|n| n.to_string_lossy().starts_with("auto-"))
+}
+
+fn status_label(status: &WorktreeStatus) -> &'static str {
+    match status {
+        WorktreeStatus::Idle => "idle",
+        WorktreeStatus::Running => "running",
+        WorktreeStatus::NeedsReview => "needs review",
+        WorktreeStatus::CIFailing => "CI failing",
+        WorktreeStatus::PRMerged => "merged",
+        WorktreeStatus::Error => "error",
+        WorktreeStatus::Deleting => "deleting",
+    }
+}
+
+fn pr_state_label(pr: &PrStatus) -> &'static str {
+    match pr {
+        PrStatus::Loading => "loading…",
+        PrStatus::NoPr => "no PR",
+        PrStatus::Draft => "draft",
+        PrStatus::Open => "open",
+        PrStatus::ChecksRunning => "checks running",
+        PrStatus::ChecksFailing => "checks failing",
+        PrStatus::ChecksPassing => "checks passing",
+        PrStatus::Approved => "approved",
+        PrStatus::Merged => "merged",
+        PrStatus::Closed => "closed",
+    }
+}
+
+pub fn detail_lines(
+    wt: &WorktreeView,
+    is_root: bool,
+    now: DateTime<Utc>,
+    spinner_frame: usize,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let dim = Style::default().fg(Color::DarkGray);
+    let age = |t: DateTime<Utc>| format_age((now - t).num_seconds());
+    let (glyph, color) = row_glyph(wt, spinner_frame);
+
+    let mut status = status_label(&wt.status).to_string();
+    if let Some(started) = wt.run_started_at {
+        status.push_str(&format!(" {}", age(started)));
+    }
+    let title = vec![
+        Span::styled(format!("{glyph} "), Style::default().fg(color)),
+        Span::styled(
+            wt.name.clone(),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("  {status}"), Style::default().fg(color)),
+    ];
+
+    let folder = if is_root {
+        "root".to_string()
+    } else {
+        wt.path
+            .file_name()
+            .map(|n| short_folder(&n.to_string_lossy()))
+            .unwrap_or_default()
+    };
+    let mut where_parts = vec![folder, wt.branch.clone()];
+    where_parts.extend(wt.prompt_slug.as_ref().map(|p| format!("p:{p}")));
+    where_parts.push(match age(wt.created_at).as_str() {
+        "now" => "started just now".to_string(),
+        ago => format!("started {ago} ago"),
+    });
+    let place = vec![Span::styled(where_parts.join(" · "), dim)];
+
+    let pr = match wt.pr_number {
+        None => vec![Span::styled(pr_state_label(&wt.pr_status), dim)],
+        Some(n) => {
+            let mut spans = vec![Span::raw(format!("#{n}"))];
+            if let Some(title) = &wt.pr_title {
+                spans.push(Span::raw(format!(" {title}")));
+            }
+            spans.push(Span::styled(
+                format!(" · {}", pr_state_label(&wt.pr_status)),
+                Style::default().fg(pr_status_colors(&wt.pr_status)),
+            ));
+            if let Some(c) = wt.unresolved_comments.filter(|c| *c > 0) {
+                spans.push(Span::styled(
+                    format!(" · !{c} unresolved"),
+                    Style::default()
+                        .fg(Color::LightRed)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            spans
+        }
+    };
+
+    let last = match (&wt.status, &wt.activity, &wt.last_summary) {
+        (WorktreeStatus::Running, activity, _) => Span::styled(
+            format!("└ {}", activity.as_deref().unwrap_or("working…")),
+            Style::default().fg(Color::Yellow),
+        ),
+        (_, _, Some(summary)) => Span::styled(format!("└ {summary}"), dim),
+        _ => Span::styled("└ no activity yet", dim),
+    };
+
+    [title, place, pr, vec![last]]
+        .into_iter()
+        .map(|spans| Line::from(fit_spans(spans, width)))
+        .collect()
 }
 
 fn pr_label(wt: &WorktreeView) -> (String, Option<Color>) {
@@ -486,6 +661,17 @@ fn cut_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
     out
 }
 
+fn fit_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
+    let total: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    if total <= max || max == 0 {
+        return cut_spans(spans, max);
+    }
+    let mut out = cut_spans(spans, max - 1);
+    let style = out.last().map_or_else(Style::default, |s| s.style);
+    out.push(Span::styled("…", style));
+    out
+}
+
 fn pad(s: &str, w: usize) -> String {
     format!("{:<w$}", truncate(s, w))
 }
@@ -504,6 +690,19 @@ fn short_id(folder: &str) -> String {
 }
 
 /// Truncate a string to at most `max` characters, appending `…` if truncated.
+fn short_folder(folder: &str) -> String {
+    match folder.len().checked_sub(36) {
+        Some(i)
+            if folder
+                .get(i..)
+                .is_some_and(|t| uuid::Uuid::parse_str(t).is_ok()) =>
+        {
+            format!("{}{}", &folder[..i], &folder[i..i + 8])
+        }
+        _ => folder.to_string(),
+    }
+}
+
 fn truncate(s: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
@@ -567,22 +766,24 @@ pub(crate) mod tests {
         selected: usize,
         (w, h): (u16, u16),
     ) -> Terminal<TestBackend> {
-        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-        let now = worktrees.first().map_or_else(Utc::now, |wt| wt.updated_at);
         let data = ListData {
             projects,
             worktrees,
             repos,
             attention,
             spinner_frame: 0,
-            now,
+            now: worktrees.first().map_or_else(Utc::now, |wt| wt.updated_at),
+            compact: false,
         };
+        let mut grid = GridView::new();
+        grid.selected = selected;
+        draw(&mut grid, &data, (w, h))
+    }
+
+    fn draw(grid: &mut GridView, data: &ListData, (w, h): (u16, u16)) -> Terminal<TestBackend> {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
         terminal
-            .draw(|frame| {
-                let mut grid = GridView::new();
-                grid.selected = selected;
-                grid.render(frame, frame.area(), &data)
-            })
+            .draw(|frame| grid.render(frame, frame.area(), data))
             .unwrap();
         terminal
     }
@@ -691,6 +892,128 @@ pub(crate) mod tests {
         let lines = buffer_lines(&terminal);
         assert_eq!(lines[1], "  ● a long worktree name h  now");
         assert_eq!(lines[1].chars().count(), MIN_LIST_WIDTH as usize);
+    }
+
+    #[test]
+    fn compact_tree_rows_show_age_or_comments() {
+        let t0 = Utc::now();
+        let wts = vec![
+            WorktreeView {
+                updated_at: t0 - chrono::Duration::minutes(4),
+                ..wv("core", "wide list layout")
+            },
+            WorktreeView {
+                status: WorktreeStatus::NeedsReview,
+                unresolved_comments: Some(12),
+                updated_at: t0,
+                ..wv("core", "a name that is much too long to fit")
+            },
+        ];
+        let data = ListData {
+            projects: &projs(&["core"]),
+            worktrees: &wts,
+            repos: &HashMap::from([(PathBuf::from("/wt/core/root"), Some("o/core".into()))]),
+            attention: &HashSet::new(),
+            spinner_frame: 0,
+            now: t0,
+            compact: true,
+        };
+        let mut grid = GridView::new();
+        let terminal = draw(&mut grid, &data, (MIN_LIST_WIDTH, 3));
+        assert_eq!(
+            buffer_lines(&terminal),
+            [
+                "▾ core ────────────────────── 2",
+                "› ● wide list layout         4m",
+                "  ◆ a name that is much t…  !12",
+            ]
+        );
+    }
+
+    #[test]
+    fn scroll_moves_only_when_the_selection_leaves_the_window() {
+        assert_eq!(scroll_offset(0, (9, 9), 12, 4), 6, "down past the bottom");
+        assert_eq!(scroll_offset(6, (8, 8), 12, 4), 6, "up inside the window");
+        assert_eq!(scroll_offset(6, (5, 5), 12, 4), 5, "up past the top");
+        assert_eq!(scroll_offset(6, (7, 8), 12, 4), 6, "two-line item fits");
+        assert_eq!(scroll_offset(6, (1, 1), 3, 4), 0, "list shrank");
+        assert_eq!(scroll_offset(3, (0, 0), 12, 0), 0);
+    }
+
+    #[test]
+    fn moving_up_keeps_the_scroll_and_shows_the_project_header() {
+        let wts: Vec<_> = (0..10).map(|i| wv("p", &format!("w{i}"))).collect();
+        let data = ListData {
+            projects: &projs(&["p"]),
+            worktrees: &wts,
+            repos: &HashMap::new(),
+            attention: &HashSet::new(),
+            spinner_frame: 0,
+            now: wts[0].updated_at,
+            compact: false,
+        };
+        let mut grid = GridView::new();
+        grid.selected = 9;
+        draw(&mut grid, &data, (40, 4));
+        grid.selected = 8;
+        let lines = buffer_lines(&draw(&mut grid, &data, (40, 4)));
+        assert!(lines[2].starts_with("› ● w8"), "{lines:?}");
+        grid.selected = 0;
+        let lines = buffer_lines(&draw(&mut grid, &data, (40, 4)));
+        assert!(lines[0].starts_with("▾ p"), "{lines:?}");
+    }
+
+    #[test]
+    fn detail_strip_lines() {
+        let t0 = Utc::now();
+        let text = |lines: Vec<Line>| -> Vec<String> {
+            lines
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.to_string()).collect())
+                .collect()
+        };
+        let running = WorktreeView {
+            path: PathBuf::from("/wt/core/kara-5e6f7a8b-0000-4000-8000-000000000000"),
+            branch: "issue-31".into(),
+            prompt_slug: Some("compact".into()),
+            status: WorktreeStatus::Running,
+            run_started_at: Some(t0 - chrono::Duration::minutes(4)),
+            created_at: t0 - chrono::Duration::hours(2),
+            activity: Some("Editing grid.rs".into()),
+            pr_number: Some(33),
+            pr_title: Some("wide list layout".into()),
+            pr_status: PrStatus::ChecksRunning,
+            unresolved_comments: Some(2),
+            ..wv("core", "compact layout")
+        };
+        assert_eq!(
+            text(detail_lines(&running, false, t0, 0, 100)),
+            [
+                "⠋ compact layout  running 4m",
+                "kara-5e6f7a8b · issue-31 · p:compact · started 2h ago",
+                "#33 wide list layout · checks running · !2 unresolved",
+                "└ Editing grid.rs",
+            ]
+        );
+        let narrow = text(detail_lines(&running, false, t0, 0, 30));
+        assert_eq!(narrow[1], "kara-5e6f7a8b · issue-31 · p:…");
+        assert!(narrow.iter().all(|l| l.chars().count() <= 30), "{narrow:?}");
+
+        let root = WorktreeView {
+            branch: "master".into(),
+            last_summary: Some("Fixed the flaky test".into()),
+            created_at: t0,
+            ..wv("core", "Unnamed")
+        };
+        assert_eq!(
+            text(detail_lines(&root, true, t0, 0, 100)),
+            [
+                "● Unnamed  idle",
+                "root · master · started just now",
+                "no PR",
+                "└ Fixed the flaky test",
+            ]
+        );
     }
 
     #[test]
@@ -805,6 +1128,22 @@ pub(crate) mod tests {
         assert_eq!(short_id(&format!("auto-nightly-scout-{uuid}")), "1a2b3c4d");
         assert_eq!(short_id("my-repo"), "my-repo");
         assert_eq!(short_id("karazhan-checkout"), "karazhan");
+    }
+
+    #[test]
+    fn short_folder_keeps_the_prefix() {
+        let uuid = "1a2b3c4d-0000-4000-8000-000000000000";
+        assert_eq!(short_folder(uuid), "1a2b3c4d");
+        assert_eq!(short_folder(&format!("kara-{uuid}")), "kara-1a2b3c4d");
+        assert_eq!(
+            short_folder(&format!("auto-scout-{uuid}")),
+            "auto-scout-1a2b3c4d"
+        );
+        assert_eq!(
+            short_folder("karazhan-checkout-with-a-long-folder-name"),
+            "karazhan-checkout-with-a-long-folder-name"
+        );
+        assert_eq!(short_folder("my-repo"), "my-repo");
     }
 
     #[test]

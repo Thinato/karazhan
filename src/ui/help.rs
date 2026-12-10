@@ -143,7 +143,7 @@ fn help_lines(prefix: &str) -> Vec<Line<'static>> {
         ),
         kv(
             "< / >   ",
-            "widen / narrow the terminal pane by 5 columns (Ctrl: 1)",
+            "widen / narrow the terminal pane by 5 columns (Ctrl: 1; wide layout)",
             key,
             desc,
         ),
@@ -157,6 +157,10 @@ fn help_lines(prefix: &str) -> Vec<Line<'static>> {
         Line::from(""),
         Line::from(Span::styled(
             "  one row per worktree, grouped by project; j/k run through every project.",
+            dim,
+        )),
+        Line::from(Span::styled(
+            "  below 150 columns: a 31-column tree plus a detail strip above the terminal.",
             dim,
         )),
         Line::from(Span::styled(

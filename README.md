@@ -60,6 +60,17 @@ The Grid view has a top bar with counts (worktrees, running, needs you, CI faili
 
 selection marker, status glyph, name, folder id (`root` for the main checkout, whose branch takes the PR column), PR (`#n`, `merged`, `closed` or `—`), CI (`✓` passing, `✗` failing, `⟳` running), `!n` unresolved review comments, and time since the last change. A running agent adds a dim line with what it is doing. A `◆` in the marker column means that worktree's terminal rang the bell.
 
+Below 150 columns the Grid view switches to a compact layout, live as you resize: the list becomes a 31-column tree (glyph, name, and age, or `!n` when the PR has unresolved comments), and a 4-line strip above the terminal shows the selected worktree:
+
+```
+◆ compact layout  needs review
+kara-5e6f7a8b · issue-31 · p:compact · started 2h ago
+#34 compact layout · checks passing · !2 unresolved
+└ Fixed the flaky test
+```
+
+name and status (with the elapsed time while running); folder, branch, prompt and age; PR number, title, state and unresolved comments; the agent's current activity or last summary. Long values end in `…`.
+
 Press `?` any time for the in-app keybinding overlay, or `Ctrl-p` for the command palette.
 
 ### Key bindings
@@ -102,7 +113,7 @@ Press `?` any time for the in-app keybinding overlay, or `Ctrl-p` for the comman
 | `o` / `y` / `Y` | Open PR in browser / copy PR URL / copy URL + title |
 | `R` | Resume session (recover an errored/interrupted run) |
 | `s` | Copy a `cd <worktree> && resume` shell command to debug it yourself |
-| `<` / `>` | Widen / narrow the terminal pane by 5 columns (`Ctrl` for 1); the list stays 31–100 columns |
+| `<` / `>` | Widen / narrow the terminal pane by 5 columns (`Ctrl` for 1); the list stays 31–100 columns (wide layout only) |
 | `r` | Refresh the worktree list |
 
 ### Worktree status colors
