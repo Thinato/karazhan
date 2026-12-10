@@ -10,32 +10,24 @@ use ratatui::{
 
 use tui_term::widget::PseudoTerminal;
 
-use crate::ui::grid::CELL_W;
+use crate::ui::grid::MIN_LIST_WIDTH;
 
-/// Default terminal-pane width, in percent of the terminal width.
-pub const DEFAULT_PANE_PCT: u16 = 60;
+const MIN_PANE_WIDTH: u16 = 30;
 
-/// Resolve the terminal-pane width: `pct`% of `term_w`, clamped to a minimum of
-/// 30 columns and a maximum of 80% of the terminal width.
-pub fn effective_pane_width(term_w: u16, pct: u16) -> u16 {
-    let hi = ((term_w as u32 * 4) / 5).max(30) as u16;
-    ((term_w as u32 * pct as u32 / 100) as u16).clamp(30, hi)
-}
-
-/// Split `area` into (grid, pane).  The grid keeps at least `CELL_W` columns
-/// when there is room for them.  The key handlers derive their grid column
-/// count from this same function, so motion and render never disagree.
-pub fn split_grid_pane(area: Rect, pct: u16) -> (Rect, Rect) {
-    let pane_w = effective_pane_width(area.width, pct).min(area.width.saturating_sub(CELL_W));
-    let grid_w = area.width - pane_w;
+pub fn split_list_pane(area: Rect, list_w: u16) -> (Rect, Rect) {
+    let list_w = list_w
+        .min(area.width.saturating_sub(MIN_PANE_WIDTH + 1))
+        .max(MIN_LIST_WIDTH)
+        .min(area.width);
+    let gap = (area.width > list_w) as u16;
     (
         Rect {
-            width: grid_w,
+            width: list_w,
             ..area
         },
         Rect {
-            x: area.x + grid_w,
-            width: pane_w,
+            x: area.x + list_w + gap,
+            width: area.width - list_w - gap,
             ..area
         },
     )
@@ -208,31 +200,18 @@ mod tests {
     }
 
     #[test]
-    fn effective_pane_width_default_60pct() {
-        assert_eq!(effective_pane_width(200, DEFAULT_PANE_PCT), 120);
-        assert_eq!(effective_pane_width(100, DEFAULT_PANE_PCT), 60);
-    }
-
-    #[test]
-    fn effective_pane_width_clamps() {
-        // Within bounds → unchanged.
-        assert_eq!(effective_pane_width(200, 18), 36);
-        // Below the 30-col floor → 30.
-        assert_eq!(effective_pane_width(200, 5), 30);
-        // Above the 80% cap (160) → 160.
-        assert_eq!(effective_pane_width(200, 100), 160);
-        // Tiny terminal: 80% (24) is below the floor, so the 30 floor wins.
-        assert_eq!(effective_pane_width(30, DEFAULT_PANE_PCT), 30);
-    }
-
-    #[test]
-    fn split_matches_grid_width() {
-        for w in [40, 80, 120, 250] {
-            let (grid, pane) = split_grid_pane(Rect::new(0, 0, w, 10), DEFAULT_PANE_PCT);
-            assert_eq!(grid.width + pane.width, w, "w={w}");
-            assert!(grid.width >= CELL_W, "w={w}");
-            assert_eq!(pane.x, grid.width, "w={w}");
-        }
+    fn split_gives_the_list_its_width_and_the_pane_the_rest() {
+        let split = |w, list_w| {
+            let (list, pane) = split_list_pane(Rect::new(0, 0, w, 10), list_w);
+            assert_eq!(pane.x + pane.width, w, "w={w}");
+            assert!(pane.x - list.width <= 1, "w={w}");
+            (list.width, pane.width)
+        };
+        assert_eq!(split(200, 70), (70, 129));
+        assert_eq!(split(200, 100), (100, 99));
+        assert_eq!(split(80, 70), (49, 30), "the pane keeps 30 columns");
+        assert_eq!(split(50, 70), (31, 18), "the list keeps 31 columns");
+        assert_eq!(split(20, 70), (20, 0));
     }
 
     #[test]
