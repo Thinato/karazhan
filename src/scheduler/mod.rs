@@ -30,9 +30,9 @@ pub(crate) fn rules(shared: &Shared) -> Vec<Automation> {
 
 /// DISCLAIMER: the length is part of the stamp because an mtime can repeat
 /// within its resolution on some filesystems.
-type Stamp = (SystemTime, u64);
+pub(crate) type Stamp = (SystemTime, u64);
 
-fn stamp(path: &Path) -> Option<Stamp> {
+pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
     let meta = std::fs::metadata(path).ok()?;
     Some((meta.modified().ok()?, meta.len()))
 }

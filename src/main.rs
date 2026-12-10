@@ -272,7 +272,7 @@ async fn run_client() -> Result<()> {
     // The library now reads prompts per-project from each project's
     // <project>/.karazhan/prompts/ dir (populated on the first Snapshot), so no
     // global prompt_dir is resolved here.
-    let app = App::new(event_rx, cfg, client);
+    let app = App::new(event_rx, cfg, Config::config_path(), client);
 
     let result = app.run(&mut terminal).await;
 
