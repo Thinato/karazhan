@@ -53,7 +53,7 @@ use crate::worktree::model::{PrStatus, Worktree, WorktreeStatus};
 /// the handshake request and a `ProtocolMismatch` reply even when every other
 /// wire-format item has changed. Do NOT reorder these two; only append new
 /// variants after `ProtocolMismatch`.
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /// Maximum frame body size accepted by `read_frame_async` (64 MiB).
 const MAX_FRAME_LEN: u32 = 64 * 1024 * 1024;
@@ -101,6 +101,8 @@ pub struct WorktreeView {
     pub created_at: DateTime<Utc>,
     /// When the worktree was last used (any status/name/PR/flag mutation).
     pub updated_at: DateTime<Utc>,
+    /// Worktree of the karazhan session that created this one, if any.
+    pub parent: Option<PathBuf>,
 }
 
 impl WorktreeView {
@@ -130,6 +132,7 @@ impl WorktreeView {
             run_started_at: None,
             created_at: wt.created_at,
             updated_at: wt.updated_at,
+            parent: wt.parent.clone(),
         }
     }
 }
@@ -250,6 +253,8 @@ pub enum ClientMsg {
         project: String,
         prompt_slug: Option<String>,
         prompt_body: Option<String>,
+        /// Worktree of the session asking for it (MCP); `None` from the TUI.
+        parent: Option<PathBuf>,
     },
     /// Register a git repository as a new project in the global registry.
     AddProject {
@@ -595,6 +600,7 @@ mod tests {
             session_id: None,
             created_at: now,
             updated_at: now,
+            parent: None,
         };
         rt(&wv);
     }
@@ -623,6 +629,7 @@ mod tests {
             session_id: None,
             created_at: now,
             updated_at: now,
+            parent: None,
         };
         rt(&wv);
     }
@@ -663,6 +670,7 @@ mod tests {
                 session_id: None,
                 created_at: now,
                 updated_at: now,
+                parent: None,
             };
             rt(&wv);
         }
@@ -692,6 +700,7 @@ mod tests {
             session_id: None,
             created_at: now,
             updated_at: now,
+            parent: None,
         };
         rt(&wv);
         assert_eq!(wv.pr_title, Some("Add copy PR URL + title command".into()));
@@ -743,6 +752,7 @@ mod tests {
                 session_id: None,
                 created_at: now,
                 updated_at: now,
+                parent: None,
             }],
         });
     }
@@ -756,7 +766,7 @@ mod tests {
 
     #[test]
     fn protocol_version_is_twenty() {
-        assert_eq!(PROTOCOL_VERSION, 20);
+        assert_eq!(PROTOCOL_VERSION, 21);
     }
 
     #[test]
@@ -904,6 +914,7 @@ mod tests {
             project: "karazhan".into(),
             prompt_slug: None,
             prompt_body: None,
+            parent: None,
         });
     }
 
@@ -913,6 +924,7 @@ mod tests {
             project: "karazhan".into(),
             prompt_slug: Some("refactor".into()),
             prompt_body: Some("refactor the parser".into()),
+            parent: Some("/wt/kara-a".into()),
         });
     }
 
@@ -1231,6 +1243,7 @@ mod tests {
             updated_at: now,
             session_id: None,
             automation: None,
+            parent: None,
         };
         let view = WorktreeView::from_worktree(&wt, "karazhan".into(), Some("summary here".into()));
         assert_eq!(view.path, wt.path);

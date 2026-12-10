@@ -232,6 +232,7 @@ async fn fire(
             slot.unwrap_or(now).format("%a %H:%M"),
             a.name
         )),
+        None,
     )
     .await;
     AutomationOutcome::Started

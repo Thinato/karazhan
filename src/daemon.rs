@@ -1309,8 +1309,18 @@ async fn handle_client_msg(shared: &Arc<Shared>, msg: ClientMsg) {
             project,
             prompt_slug,
             prompt_body,
+            parent,
         } => {
-            new_worktree(shared, project, prompt_slug, prompt_body, None, None).await;
+            new_worktree(
+                shared,
+                project,
+                prompt_slug,
+                prompt_body,
+                None,
+                None,
+                parent,
+            )
+            .await;
         }
         ClientMsg::AddProject { path } => {
             add_project(shared, &path).await;
@@ -1834,7 +1844,8 @@ async fn set_pr_number(shared: &Arc<Shared>, path: &Path, pr: Option<u64>) {
 /// When `prompt_body` is `Some`, additionally drive the agent on the new
 /// worktree (same path as `RunPrompt`).  `automation` names the
 /// `[[automations]]` entry starting it, recorded for cleanup and used in the
-/// folder name; `name` replaces the default "Unnamed".
+/// folder name; `name` replaces the default "Unnamed"; `parent` is the
+/// worktree of the session that asked for it.
 pub(crate) async fn new_worktree(
     shared: &Arc<Shared>,
     project: String,
@@ -1842,6 +1853,7 @@ pub(crate) async fn new_worktree(
     prompt_body: Option<String>,
     automation: Option<String>,
     name: Option<String>,
+    parent: Option<PathBuf>,
 ) {
     // Resolve the target project's base dir + worktree settings up-front (clone
     // what we need so we don't hold the projects lock across git/state I/O).
@@ -1873,12 +1885,12 @@ pub(crate) async fn new_worktree(
         .join(&owner)
         .join(&project)
         .join(worktree_folder(automation.as_deref(), uuid::Uuid::new_v4()));
-    let parent = path.parent().expect("path always has a parent");
+    let dir = path.parent().expect("path always has a parent");
 
-    if let Err(e) = std::fs::create_dir_all(parent) {
+    if let Err(e) = std::fs::create_dir_all(dir) {
         shared.error(
             None,
-            format!("cannot create worktrees dir {}: {e}", parent.display()),
+            format!("cannot create worktrees dir {}: {e}", dir.display()),
         );
         return;
     }
@@ -1895,11 +1907,12 @@ pub(crate) async fn new_worktree(
     };
     let canonical = created.path.clone();
 
-    if prompt_slug.is_some() || automation.is_some() || name.is_some() {
+    if prompt_slug.is_some() || automation.is_some() || name.is_some() || parent.is_some() {
         let result = state::update(&root, |st| {
             if let Some(w) = st.worktrees.iter_mut().find(|w| w.path == canonical) {
                 w.prompt_slug = prompt_slug.clone();
                 w.automation = automation;
+                w.parent = parent;
                 if let Some(name) = name {
                     w.name = name;
                 }
@@ -2927,6 +2940,7 @@ mod tests {
             updated_at: now,
             session_id: None,
             automation: None,
+            parent: None,
         };
         {
             let mut reg = shared.registry.lock().await;
@@ -3242,6 +3256,7 @@ mod tests {
                 project: "proj".to_string(),
                 prompt_slug: None,
                 prompt_body: None,
+                parent: None,
             },
         )
         .await;
@@ -3274,6 +3289,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_worktree_records_its_parent_across_a_restart() {
+        let (_dir, root) = make_temp_repo();
+        let gh: Arc<dyn GhRunner> = Arc::new(MockGh::new(vec![]));
+        let shared = make_shared(root.clone(), gh).await;
+        let parent = root.canonicalize().unwrap();
+
+        handle_client_msg(
+            &shared,
+            ClientMsg::NewWorktree {
+                project: "proj".to_string(),
+                prompt_slug: None,
+                prompt_body: None,
+                parent: Some(parent.clone()),
+            },
+        )
+        .await;
+
+        let created = {
+            let reg = shared.registry.lock().await;
+            let v = reg
+                .worktrees
+                .values()
+                .find(|v| v.path.to_string_lossy().contains("/local/proj/"))
+                .expect("the new worktree")
+                .clone();
+            assert_eq!(v.parent.as_ref(), Some(&parent));
+            v.path
+        };
+        let reloaded = WorktreeManager::new(root).list().unwrap();
+        let wt = reloaded.iter().find(|w| w.path == created).unwrap();
+        assert_eq!(wt.parent, Some(parent), "read back from state.toml");
+    }
+
+    #[tokio::test]
     async fn new_worktree_with_prompt_drives_agent_to_running() {
         let (_dir, root) = make_temp_repo();
         let gh: Arc<dyn GhRunner> = Arc::new(MockGh::new(vec![]));
@@ -3287,6 +3336,7 @@ mod tests {
                 project: "proj".to_string(),
                 prompt_slug: Some("refactor".to_string()),
                 prompt_body: Some("do the refactor".to_string()),
+                parent: None,
             },
         )
         .await;
@@ -4012,6 +4062,7 @@ mod tests {
             updated_at: now,
             session_id: None,
             automation: None,
+            parent: None,
         };
         {
             let mut reg = shared.registry.lock().await;
@@ -4069,6 +4120,7 @@ mod tests {
                 project: "beta".to_string(),
                 prompt_slug: None,
                 prompt_body: None,
+                parent: None,
             },
         )
         .await;
@@ -4116,6 +4168,7 @@ mod tests {
                 project: "proj".to_string(),
                 prompt_slug: None,
                 prompt_body: None,
+                parent: None,
             },
         )
         .await;
@@ -4738,6 +4791,7 @@ mod tests {
                 project: "proj".to_string(),
                 prompt_slug: Some("refactor".to_string()),
                 prompt_body: Some("do the refactor".to_string()),
+                parent: None,
             },
         )
         .await;
@@ -4794,6 +4848,7 @@ mod tests {
                 project: "proj".to_string(),
                 prompt_slug: None,
                 prompt_body: None,
+                parent: None,
             },
         )
         .await;
@@ -5371,6 +5426,7 @@ mod tests {
                 project: "proj".to_string(),
                 prompt_slug: None,
                 prompt_body: None,
+                parent: None,
             },
         )
         .await;

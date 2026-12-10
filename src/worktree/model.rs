@@ -122,6 +122,10 @@ pub struct Worktree {
     /// for worktrees started by hand, which automation cleanup never touches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation: Option<String>,
+    /// Worktree of the karazhan session that created this one (MCP
+    /// `new_worktree`); `None` for worktrees made from the TUI or automations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<PathBuf>,
 }
 
 impl Worktree {
@@ -145,6 +149,7 @@ impl Worktree {
             updated_at: now,
             session_id: None,
             automation: None,
+            parent: None,
         }
     }
 }
@@ -216,6 +221,17 @@ unresolved_comments = 3
 "#;
         let wt: Worktree = toml::from_str(toml_with_field).expect("deserialize");
         assert_eq!(wt.unresolved_comments, Some(3));
+    }
+
+    #[test]
+    fn serde_parent_defaults_to_none_and_round_trips() {
+        let old = "path = \"/tmp/wt\"\nbranch = \"feat\"\nauto_continue_on_merge = false\n";
+        let mut wt: Worktree = toml::from_str(old).expect("old state loads");
+        assert_eq!(wt.parent, None);
+        assert!(!toml::to_string(&wt).unwrap().contains("parent"));
+        wt.parent = Some(PathBuf::from("/wt/kara-a"));
+        let back: Worktree = toml::from_str(&toml::to_string(&wt).unwrap()).unwrap();
+        assert_eq!(back.parent, Some(PathBuf::from("/wt/kara-a")));
     }
 
     #[test]

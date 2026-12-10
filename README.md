@@ -48,7 +48,7 @@ karazhan
 
 The top bar is a row of tabs, each with a live count: **Worktrees · Running · Needs you · CI failing · Automations · Library**, with the next automation run on the right. `Tab` / `Shift-Tab` cycle them. You start on Worktrees.
 
-- **Worktrees** — the worktree list (70 columns wide by default) beside the selected worktree's terminal. Navigate with `j`/`k`, fire commands at the selection, watch status change live. `z` folds or unfolds the selected project (a folded project is one `▸ name … n` line).
+- **Worktrees** — the worktree list (70 columns wide by default) beside the selected worktree's terminal. Navigate with `j`/`k`, fire commands at the selection, watch status change live. `z` folds or unfolds the selected project (a folded project is one `▸ name … n` line), or, on a worktree with children, just its children.
 - **Running** / **CI failing** — the same list, showing only worktrees whose agent is running, or whose CI is failing.
 - **Needs you** — what is waiting on you, in three groups: **Review** (the agent or an automation finished, or the PR has unresolved comments), **CI failing**, and **Waiting for input** (a terminal rang the bell). Each row says why, newest first; a worktree whose agent is running is left out. `⏎` attaches its terminal, `p` / `i` / `o` address comments / fix CI / open the PR, and `x` dismisses the item until that worktree changes.
 - **Automations** — every `[[automations]]` entry with its project, schedule and next run, and a dim line with the last run (when, manual or scheduled, outcome). The right pane shows the selected automation's settings (prompt, days and times, catch-up, cleanup, and whether a `when` check gates it; the check's command is never shown) and the worktrees it started. `r` runs it now and shows the outcome in the footer, `⏎` opens its latest run in the Worktrees tab, `e` opens the global config in `$EDITOR` (the daemon applies changes within 30 seconds).
@@ -62,6 +62,17 @@ The footer shows the mode (`NAV` for the list, `TERM` for the terminal), the cur
 ```
 
 selection marker, status glyph, name, folder id (`root` for the main checkout, whose branch takes the PR column), PR (`#n`, `merged`, `closed` or `—`), CI (`✓` passing, `✗` failing, `⟳` running), `!n` unresolved review comments, and time since the last change. A running agent adds a dim line with what it is doing. A `◆` in the marker column means that worktree's terminal rang the bell.
+
+A worktree that a karazhan session created through the MCP `new_worktree` tool is listed under that session's worktree, in both layouts. The parent shows how many children it has (`2 ↓`, or `2 ▸` while folded):
+
+```
+  ● parser rewrite 2 ↓
+  ├ ● lexer tests 1 ↓
+  │ └ ● fuzz corpus
+  └ ● docs pass
+```
+
+A child whose parent was removed, or lives in another project, is listed at the top level. The Running, CI failing and Needs you tabs stay flat lists.
 
 Below 150 columns the worktree tabs switch to a compact layout, live as you resize: the list becomes a 31-column tree (glyph, name, and age, or `!n` when the PR has unresolved comments), and a 4-line strip above the terminal shows the selected worktree:
 
@@ -115,7 +126,7 @@ Press `?` any time for the in-app keybinding overlay, or `Ctrl-p` for the comman
 |---|---|
 | `j` / `k` | Move selection down / up (arrows work too) |
 | `g` / `G` | Jump to first / last worktree |
-| `z` | Fold / unfold the selected project |
+| `z` | Fold / unfold the selected project, or the selected worktree's children |
 | `x` | Dismiss the selected Needs you item until its worktree changes |
 | `<n>G` | Jump to worktree at index `n` (e.g. `3G`) |
 | `c` | Run a custom free-text prompt on the selection |
@@ -496,11 +507,11 @@ sessions. Its log is `mcp.log` next to the daemon socket.
 | Tool | Does |
 |---|---|
 | `list_projects` | projects with path and worktree count |
-| `list_worktrees` | every worktree (optional `project` / `status` filter): name, folder, branch, status, PR and CI, unresolved comments, age, automation flag, path |
-| `get_worktree` | one worktree in full: PR title and url, prompt, current activity, last summary, session id |
+| `list_worktrees` | every worktree (optional `project` / `status` filter): name, folder, branch, status, PR and CI, unresolved comments, age, automation flag, children count, parent, path |
+| `get_worktree` | one worktree in full: PR title and url, prompt, current activity, last summary, session id, parent, children count |
 | `whoami` | the worktree of the karazhan session calling it |
 | `rename_worktree` | `worktree`, `name` |
-| `new_worktree` | `project` plus either `prompt` (a library slug) or `body` (text); starts the agent and returns the new worktree |
+| `new_worktree` | `project` plus either `prompt` (a library slug) or `body` (text); starts the agent and returns the new worktree. Called from a karazhan session, the new worktree records that session's worktree as its parent and is listed under it |
 | `remove_worktree` | deletes a worktree; refuses the root checkout, the caller's own worktree, a worktree whose agent is running or that is already being deleted, one with an open terminal session (every worktree karazhan creates starts with one; close it with the TUI first), and any worktree with uncommitted changes or commits on no remote (unless its PR is merged) |
 | `list_prompts` | each project's prompt library (optional `project`): slug and title |
 | `send_prompt` | `worktree`, `prompt`; same as the TUI's custom prompt (`c`). Refuses the caller's own worktree and one whose agent is running a turn. Says whether the agent picked it up within 5s, or why the daemon refused (e.g. claude is waiting on a dialog) |

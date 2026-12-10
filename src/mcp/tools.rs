@@ -17,6 +17,7 @@ pub trait Daemon {
         project: &str,
         prompt_slug: Option<String>,
         body: String,
+        parent: Option<PathBuf>,
     ) -> anyhow::Result<WorktreeView>;
     fn remove(&mut self, path: &Path) -> anyhow::Result<String>;
     fn sessions(&mut self) -> anyhow::Result<HashMap<PathBuf, Vec<u8>>>;
@@ -100,7 +101,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "list_worktrees",
-            description: "List worktrees: name, folder, branch, status, PR and CI, unresolved comments, age, automation flag, path.",
+            description: "List worktrees: name, folder, branch, status, PR and CI, unresolved comments, age, automation flag, parent and children, path.",
             schema: schema(
                 json!({
                     "project": { "type": "string", "description": "Only this project." },
@@ -114,7 +115,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "get_worktree",
-            description: "One worktree in full, including PR title and url, last summary and current activity. Defaults to self.",
+            description: "One worktree in full, including PR title and url, last summary, current activity, parent and children. Defaults to self.",
             schema: schema(json!({ "worktree": worktree }), &[]),
             read_only: true,
             destructive: false,
@@ -141,7 +142,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "new_worktree",
-            description: "Create a detached worktree in a project and start an agent on it. Pass exactly one of `prompt` (a library prompt slug) or `body` (free-text prompt).",
+            description: "Create a detached worktree in a project and start an agent on it. Pass exactly one of `prompt` (a library prompt slug) or `body` (free-text prompt). Called from a karazhan session, the new worktree is listed under that session's worktree.",
             schema: schema(
                 json!({
                     "project": { "type": "string", "description": "Project name (see list_projects)." },
@@ -196,7 +197,13 @@ fn status_key(s: &str) -> String {
         .to_lowercase()
 }
 
-fn summary_line(v: &WorktreeView, now: DateTime<Utc>) -> String {
+fn children(v: &WorktreeView, all: &[WorktreeView]) -> usize {
+    all.iter()
+        .filter(|w| w.parent.as_ref() == Some(&v.path))
+        .count()
+}
+
+fn summary_line(v: &WorktreeView, children: usize, now: DateTime<Utc>) -> String {
     let f = folder(v);
     let mut line = format!(
         "- {} [{}] {} status={:?}",
@@ -219,17 +226,23 @@ fn summary_line(v: &WorktreeView, now: DateTime<Utc>) -> String {
     if f.starts_with("auto-") {
         line += " automation";
     }
+    if children > 0 {
+        line += &format!(" children={children}");
+    }
     line += &format!(
         " created {} active {}\n  path: {}",
         ago(v.created_at, now),
         ago(v.updated_at, now),
         v.path.display()
     );
+    if let Some(p) = &v.parent {
+        line += &format!("\n  parent: {}", p.display());
+    }
     line
 }
 
-fn detail(v: &WorktreeView, now: DateTime<Utc>) -> String {
-    let mut out = summary_line(v, now);
+fn detail(v: &WorktreeView, all: &[WorktreeView], now: DateTime<Utc>) -> String {
+    let mut out = summary_line(v, children(v, all), now);
     let mut field = |k: &str, val: Option<String>| {
         if let Some(val) = val {
             out += &format!("\n  {k}: {val}");
@@ -272,7 +285,7 @@ fn list_worktrees(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
                 .as_ref()
                 .is_none_or(|s| status_key(&format!("{:?}", v.status)) == *s)
         })
-        .map(|v| summary_line(v, now))
+        .map(|v| summary_line(v, children(v, &worktrees), now))
         .collect();
     if lines.is_empty() {
         return Ok("no worktrees match".into());
@@ -285,7 +298,7 @@ fn get_worktree(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
     let (_, worktrees) = state(ctx)?;
     let me = ctx.me(&worktrees);
     let v = resolve(query, &worktrees, me.as_deref())?;
-    Ok(detail(v, Utc::now()))
+    Ok(detail(v, &worktrees, Utc::now()))
 }
 
 fn whoami(ctx: &mut Ctx, _: &Args) -> Result<String, String> {
@@ -294,7 +307,7 @@ fn whoami(ctx: &mut Ctx, _: &Args) -> Result<String, String> {
         return Ok(NOT_INSIDE.into());
     };
     let v = resolve("self", &worktrees, Some(&me))?;
-    Ok(detail(v, Utc::now()))
+    Ok(detail(v, &worktrees, Utc::now()))
 }
 
 fn rename_worktree(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
@@ -316,7 +329,10 @@ fn new_worktree(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
     let project = str_arg(args, "project")?.ok_or("`project` is required")?;
     let slug = str_arg(args, "prompt")?;
     let body = str_arg(args, "body")?.filter(|b| !b.trim().is_empty());
-    let (projects, _) = state(ctx)?;
+    let (projects, worktrees) = state(ctx)?;
+    let parent = ctx
+        .me(&worktrees)
+        .filter(|me| worktrees.iter().any(|v| v.path == *me));
     let Some(info) = projects.iter().find(|p| p.name == project) else {
         let names: Vec<&str> = projects.iter().map(|p| p.name.as_str()).collect();
         return Err(format!(
@@ -341,11 +357,11 @@ fn new_worktree(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
     };
     let v = ctx
         .daemon
-        .create(project, slug, body)
+        .create(project, slug, body, parent)
         .map_err(|e| e.to_string())?;
     Ok(format!(
         "created; the agent is starting\n{}",
-        summary_line(&v, Utc::now())
+        summary_line(&v, 0, Utc::now())
     ))
 }
 

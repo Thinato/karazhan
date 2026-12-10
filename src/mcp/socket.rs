@@ -146,12 +146,14 @@ impl Daemon for Socket {
         project: &str,
         prompt_slug: Option<String>,
         body: String,
+        parent: Option<PathBuf>,
     ) -> Result<WorktreeView> {
         let created = self.request(
             ClientMsg::NewWorktree {
                 project: project.to_string(),
                 prompt_slug,
                 prompt_body: Some(body),
+                parent,
             },
             Duration::from_secs(120),
             |before, m| match m {
