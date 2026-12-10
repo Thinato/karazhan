@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -168,6 +169,31 @@ impl Daemon for Socket {
         created.ok_or_else(|| {
             anyhow!("no new worktree appeared within 120s; check list_worktrees before retrying")
         })
+    }
+
+    /// DISCLAIMER: the daemon writes a `TermSessions` per worktree with live
+    /// sessions right after the handshake, before it reads any command, so the
+    /// side-effect-free `ListAutomations` reply marks the end of that list.
+    fn sessions(&mut self) -> Result<HashMap<PathBuf, Vec<u8>>> {
+        let mut sessions = HashMap::new();
+        let done = self.request(
+            ClientMsg::ListAutomations,
+            Duration::from_secs(10),
+            |_, m| match m {
+                SupervisorMsg::TermSessions {
+                    worktree_path,
+                    slots,
+                    ..
+                } => {
+                    sessions.insert(worktree_path.clone(), slots.clone());
+                    None
+                }
+                SupervisorMsg::Automations { .. } => Some(Ok(())),
+                _ => None,
+            },
+        )?;
+        done.ok_or_else(|| anyhow!("the daemon did not list its terminal sessions within 10s"))?;
+        Ok(sessions)
     }
 
     fn remove(&mut self, path: &Path) -> Result<String> {

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -6,6 +7,7 @@ use serde_json::{json, Map, Value};
 use super::resolve::{folder, resolve};
 use crate::ipc::{ProjectInfo, WorktreeView};
 use crate::worktree::model::PrStatus;
+use crate::worktree::WorktreeStatus;
 
 pub trait Daemon {
     fn state(&mut self) -> anyhow::Result<(Vec<ProjectInfo>, Vec<WorktreeView>)>;
@@ -17,6 +19,7 @@ pub trait Daemon {
         body: String,
     ) -> anyhow::Result<WorktreeView>;
     fn remove(&mut self, path: &Path) -> anyhow::Result<String>;
+    fn sessions(&mut self) -> anyhow::Result<HashMap<PathBuf, Vec<u8>>>;
 }
 
 pub struct Ctx {
@@ -131,7 +134,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "remove_worktree",
-            description: "Delete a worktree and end its sessions. Refuses the root checkout, the caller's own worktree, and any worktree with uncommitted changes or commits on no remote (unless its PR is merged).",
+            description: "Delete a worktree and end its sessions. Refuses the root checkout, the caller's own worktree, a worktree whose agent is running or that is already being deleted, one with an open terminal session (close it in karazhan first), and any worktree with uncommitted changes or commits on no remote (unless its PR is merged).",
             schema: schema(json!({ "worktree": worktree }), &["worktree"]),
             read_only: false,
             destructive: true,
@@ -324,12 +327,30 @@ pub fn remove_refusal(
     v: &WorktreeView,
     projects: &[ProjectInfo],
     self_path: Option<&Path>,
+    sessions: &HashMap<PathBuf, Vec<u8>>,
 ) -> Option<String> {
     if projects.iter().any(|p| p.path == v.path) {
         return Some("it is the project's root checkout".into());
     }
     if self_path == Some(v.path.as_path()) {
         return Some("it is the worktree this session runs in".into());
+    }
+    match v.status {
+        WorktreeStatus::Running => return Some("its agent is running".into()),
+        WorktreeStatus::Deleting => return Some("it is already being deleted".into()),
+        _ => {}
+    }
+    let canonical = v.path.canonicalize().ok();
+    let open = [Some(&v.path), canonical.as_ref()]
+        .into_iter()
+        .flatten()
+        .find_map(|p| sessions.get(p).filter(|slots| !slots.is_empty()));
+    if let Some(slots) = open {
+        let slots: Vec<String> = slots.iter().map(u8::to_string).collect();
+        return Some(format!(
+            "terminal session(s) {} are open; close them in karazhan first",
+            slots.join(", ")
+        ));
     }
     crate::scheduler::cleanup::unsaved_work(&v.path, v.pr_status == PrStatus::Merged)
 }
@@ -338,7 +359,8 @@ fn remove_worktree(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
     let query = str_arg(args, "worktree")?.ok_or("`worktree` is required")?;
     let (projects, worktrees) = state(ctx)?;
     let v = resolve(query, &worktrees, ctx.self_path.as_deref())?;
-    if let Some(why) = remove_refusal(v, &projects, ctx.self_path.as_deref()) {
+    let sessions = ctx.daemon.sessions().map_err(|e| e.to_string())?;
+    if let Some(why) = remove_refusal(v, &projects, ctx.self_path.as_deref(), &sessions) {
         return Err(format!("refusing to remove {}: {why}", v.path.display()));
     }
     let path = v.path.clone();
@@ -393,28 +415,57 @@ mod tests {
         }];
         let root = view(repo.to_str().unwrap(), "p", "Unnamed");
         let mut linked = view(wt.to_str().unwrap(), "p", "Unnamed");
+        let none = HashMap::new();
 
-        assert!(remove_refusal(&root, &projects, None)
+        assert!(remove_refusal(&root, &projects, None, &none)
             .unwrap()
             .contains("root checkout"));
-        assert!(remove_refusal(&linked, &projects, Some(&wt))
+        assert!(remove_refusal(&linked, &projects, Some(&wt), &none)
             .unwrap()
             .contains("this session"));
-        assert_eq!(remove_refusal(&linked, &projects, None), None);
+        assert_eq!(remove_refusal(&linked, &projects, None, &none), None);
 
         git(&wt, &["commit", "-q", "--allow-empty", "-m", "local"]);
         assert_eq!(
-            remove_refusal(&linked, &projects, None).as_deref(),
+            remove_refusal(&linked, &projects, None, &none).as_deref(),
             Some("1 commit(s) not on any remote")
         );
         linked.pr_status = PrStatus::Merged;
-        assert_eq!(remove_refusal(&linked, &projects, None), None);
+        assert_eq!(remove_refusal(&linked, &projects, None, &none), None);
 
         std::fs::write(wt.join("draft.txt"), "x").unwrap();
         assert_eq!(
-            remove_refusal(&linked, &projects, None).as_deref(),
+            remove_refusal(&linked, &projects, None, &none).as_deref(),
             Some("uncommitted or untracked changes")
         );
+    }
+
+    #[test]
+    fn remove_guard_refuses_busy_worktrees_and_open_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, wt) = repo_and_worktree(dir.path());
+        let mut v = view(wt.to_str().unwrap(), "p", "Unnamed");
+        let none = HashMap::new();
+        v.status = WorktreeStatus::Running;
+        assert_eq!(
+            remove_refusal(&v, &[], None, &none).as_deref(),
+            Some("its agent is running")
+        );
+        v.status = WorktreeStatus::Deleting;
+        assert!(remove_refusal(&v, &[], None, &none)
+            .unwrap()
+            .contains("already being deleted"));
+        v.status = WorktreeStatus::NeedsReview;
+        assert_eq!(remove_refusal(&v, &[], None, &none), None);
+
+        let canonical = wt.canonicalize().unwrap();
+        let open = HashMap::from([(canonical, vec![1, 3])]);
+        assert_eq!(
+            remove_refusal(&v, &[], None, &open).as_deref(),
+            Some("terminal session(s) 1, 3 are open; close them in karazhan first")
+        );
+        let closed = HashMap::from([(wt.clone(), vec![])]);
+        assert_eq!(remove_refusal(&v, &[], None, &closed), None);
     }
 
     #[test]

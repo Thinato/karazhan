@@ -138,6 +138,7 @@ mod tests {
     struct Fake {
         projects: Vec<ProjectInfo>,
         worktrees: Vec<WorktreeView>,
+        sessions: std::collections::HashMap<PathBuf, Vec<u8>>,
         sent: Arc<Mutex<Vec<String>>>,
     }
 
@@ -171,6 +172,9 @@ mod tests {
                 .push(format!("remove {}", path.display()));
             Ok("removed".into())
         }
+        fn sessions(&mut self) -> Result<std::collections::HashMap<PathBuf, Vec<u8>>> {
+            Ok(self.sessions.clone())
+        }
     }
 
     fn ctx(self_path: Option<&str>) -> (Ctx, Arc<Mutex<Vec<String>>>) {
@@ -187,6 +191,11 @@ mod tests {
                     "Fix login",
                 ),
             ],
+            sessions: [(
+                PathBuf::from("/wt/core/kara-1a2b3c4d-0000-4000-8000-000000000000"),
+                vec![2],
+            )]
+            .into(),
             ..Fake::default()
         };
         let sent = Arc::clone(&fake.sent);
@@ -277,6 +286,14 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("root checkout"));
+        let r = call(
+            &mut c,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"remove_worktree","arguments":{"worktree":"Fix login"}}}),
+        );
+        assert!(r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("terminal session(s) 2 are open"));
         let r = call(
             &mut c,
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"new_worktree","arguments":{"project":"core","prompt":"a","body":"b"}}}),

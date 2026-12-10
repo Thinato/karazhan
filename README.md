@@ -487,7 +487,7 @@ sessions. Its log is `mcp.log` next to the daemon socket.
 | `whoami` | the worktree of the karazhan session calling it |
 | `rename_worktree` | `worktree`, `name` |
 | `new_worktree` | `project` plus either `prompt` (a library slug) or `body` (text); starts the agent and returns the new worktree |
-| `remove_worktree` | deletes a worktree; refuses the root checkout, the caller's own worktree, and any worktree with uncommitted changes or commits on no remote (unless its PR is merged) |
+| `remove_worktree` | deletes a worktree; refuses the root checkout, the caller's own worktree, a worktree whose agent is running or that is already being deleted, one with an open terminal session (every worktree karazhan creates starts with one; close it with the TUI first), and any worktree with uncommitted changes or commits on no remote (unless its PR is merged) |
 
 A `worktree` argument is a full path, a folder name, a short id (the first 8
 characters of the folder's uuid), an exact name, or `self`. `self` is the
