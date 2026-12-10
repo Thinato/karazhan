@@ -117,7 +117,14 @@ pub fn hints(tab: Tab, term: bool, prefix: &str) -> Vec<(String, &'static str)> 
             ("⇥", "tabs"),
             ("?", "help"),
         ],
-        Tab::Automations => &[("⇥", "tabs"), ("?", "help"), ("q", "quit")],
+        Tab::Automations => &[
+            ("j/k", "move"),
+            ("r", "run now"),
+            ("⏎", "open run"),
+            ("e", "edit config"),
+            ("⇥", "tabs"),
+            ("?", "help"),
+        ],
     };
     let mut hints: Vec<(String, &'static str)> =
         pairs.iter().map(|(k, d)| (k.to_string(), *d)).collect();
@@ -232,10 +239,8 @@ mod tests {
         assert!(keys(Tab::Running, false).contains(&"^a prefix".to_string()));
         assert!(keys(Tab::Library, false).contains(&"/ filter".to_string()));
         assert!(!keys(Tab::Library, false).contains(&"z fold".to_string()));
-        assert_eq!(
-            keys(Tab::Automations, false),
-            ["⇥ tabs", "? help", "q quit"]
-        );
+        assert!(keys(Tab::Automations, false).contains(&"r run now".to_string()));
+        assert!(!keys(Tab::Automations, false).contains(&"^a prefix".to_string()));
         assert!(keys(Tab::NeedsYou, false).contains(&"x dismiss".to_string()));
         assert!(keys(Tab::NeedsYou, false).contains(&"^a prefix".to_string()));
         assert_eq!(keys(Tab::Library, true)[0], "^a h list");

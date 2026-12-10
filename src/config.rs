@@ -236,7 +236,7 @@ impl Config {
     }
 
     /// Resolve the canonical config file path without touching the filesystem.
-    fn config_path() -> Option<PathBuf> {
+    pub(crate) fn config_path() -> Option<PathBuf> {
         // Prefer $XDG_CONFIG_HOME if set.
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
             if !xdg.is_empty() {
