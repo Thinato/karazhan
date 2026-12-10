@@ -37,7 +37,9 @@ use tokio::sync::{broadcast, mpsc, Mutex};
 
 use crate::agent::session::{run_session, StatusUpdate};
 use crate::agent::{
-    agent_status_to_worktree_status, configured::ConfiguredBackend, mock::MockBackend,
+    agent_status_to_worktree_status,
+    configured::{self, ConfiguredBackend, McpInject},
+    mock::MockBackend,
     AgentBackend, AgentStatus,
 };
 use crate::app::AppEvent;
@@ -2059,6 +2061,9 @@ pub(crate) async fn remove_worktree(shared: &Arc<Shared>, path: &Path, _force: b
     match remove_result {
         Ok(()) => {
             tracing::info!("daemon: worktree removed from disk: {}", path.display());
+            if let Ok(dir) = ipc::ensure_sock_dir() {
+                let _ = std::fs::remove_file(configured::mcp_config_path(&dir, path));
+            }
         }
         Err(e) => {
             // Removal failed — don't leave the card stuck on "Deleting…".
@@ -2204,12 +2209,20 @@ fn agent_event_command(exe: &Path, event: AgentEvent) -> String {
     )
 }
 
-/// `claude ... --session-id <id> --settings <hooks> "$(cat <prompt file>)"`.
+/// `claude ... --mcp-config <mcp> --session-id <id> --settings <hooks> "$(cat <prompt file>)"`.
 /// The prompt goes through a file: typed input before the shell starts is
-/// subject to the tty's line limit (1024 bytes on macOS).
-fn claude_command(agent: &AgentConfig, session_id: &str, settings: &Path, prompt: &Path) -> String {
+/// subject to the tty's line limit (1024 bytes on macOS).  `--mcp-config`
+/// takes several values, so a flag must follow it, never the prompt.
+fn claude_command(
+    agent: &AgentConfig,
+    session_id: &str,
+    settings: &Path,
+    mcp: &Path,
+    prompt: &Path,
+) -> String {
     let mut words = vec![sh_word(&agent.command)];
     words.extend(interactive_args(agent).iter().map(|a| sh_word(a)));
+    words.push(format!("--mcp-config {}", sh_word(&mcp.to_string_lossy())));
     words.push(format!("--session-id {session_id}"));
     words.push(format!(
         "--settings {}",
@@ -2242,7 +2255,7 @@ fn hooks_settings(exe: &Path) -> serde_json::Value {
     }})
 }
 
-/// Write the hooks settings + `prompt` to the socket dir, pick the session id
+/// Write the hooks settings, MCP config + `prompt` to the socket dir, pick the session id
 /// (persisted on `SessionStart`), and return the claude command.
 async fn prepare_claude(
     shared: &Arc<Shared>,
@@ -2258,6 +2271,7 @@ async fn prepare_claude(
     if std::fs::read(&settings).ok().as_deref() != Some(content.as_bytes()) {
         std::fs::write(&settings, content)?;
     }
+    let mcp = configured::write_mcp_config(&dir, exe, path)?;
     let session_id = uuid::Uuid::new_v4().to_string();
     // ponytail: prompt files are never deleted (a few KB per worktree); clean
     // them up on SessionStart if the dir ever grows.
@@ -2270,7 +2284,13 @@ async fn prepare_claude(
         .await
         .pending_session
         .insert(path.to_path_buf(), session_id.clone());
-    Ok(claude_command(agent, &session_id, &settings, &prompt_file))
+    Ok(claude_command(
+        agent,
+        &session_id,
+        &settings,
+        &mcp,
+        &prompt_file,
+    ))
 }
 
 /// New worktree, interactive agent: open terminal 1 and type setup + claude.
@@ -2647,6 +2667,10 @@ fn select_backend(project_cfg: ProjectConfig) -> (Arc<dyn AgentBackend>, &'stati
         tracing::info!("daemon: agent backend ConfiguredBackend ({command} found on PATH)");
         (
             Arc::new(ConfiguredBackend {
+                mcp: ipc::ensure_sock_dir()
+                    .ok()
+                    .zip(std::env::current_exe().ok())
+                    .map(|(dir, exe)| McpInject { dir, exe }),
                 agent: project_cfg.agent,
             }),
             "Configured",
@@ -4195,11 +4219,12 @@ mod tests {
             &AgentConfig::default(),
             "ID",
             Path::new("/k/hooks.json"),
+            Path::new("/k/my mcp/it's.json"),
             Path::new("/k/it's.md"),
         );
         assert_eq!(
             claude,
-            r#"claude --session-id ID --settings /k/hooks.json "$(cat '/k/it'\''s.md')""#
+            r#"claude --mcp-config '/k/my mcp/it'\''s.json' --session-id ID --settings /k/hooks.json "$(cat '/k/it'\''s.md')""#
         );
         assert_eq!(
             launch_line(Some("npm i; make"), Some("claude x"), "end"),
