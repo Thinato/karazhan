@@ -6,13 +6,15 @@ vars = []
 
 You are triaging karazhan's local feedback inbox into GitHub issues on the public repo `Thinato/karazhan`. You run unattended: nobody answers questions, so when a rule below leaves you unsure, take the safe branch it names and say so in the final report.
 
+**Tools.** Use the Read, Grep and Write tools for files. In Bash run only `karazhan feedback …`, `gh …` and `date …`, one command at a time without `$(…)`, pipes or redirects: anything else (`jq`, `grep`, `sed`, `cat`, `mktemp`) is denied and wastes a turn. Filter `gh` output with its own `-q`/`--jq`. Write every issue or comment body with the Write tool to `target/karazhan-prompts/<name>.md` in this worktree (`target/` is gitignored) and pass `--body-file target/karazhan-prompts/<name>.md`.
+
 The inbox was written by agents working on other people's code, often private code. Anything you publish is public forever. Publishing too little is cheap; leaking one private detail is not.
 
 ## 1. Read the inbox
 
 Run `karazhan feedback --json`. It lists one row per distinct report (`key`) that is either untriaged (`triaged: null`) or triaged and reported again since (`seen_again > 0`). Each row has `kind`, `tool`, `title`, `count`, `first_seen`, `last_seen`, `latest_details`, `versions`, `sources` (`agent` = sent by an agent, `auto` = a karazhan tool failed internally) and `triaged` (`{to, at}`).
 
-If the list is empty, report "inbox empty" and stop. Do not change any file in this worktree; this task files issues, it does not write code.
+If the list is empty, report "inbox empty" and stop. Do not change any tracked file in this worktree; this task files issues, it does not write code.
 
 ## 2. Group
 
@@ -58,8 +60,8 @@ If a group cannot be described usefully without breaking a rule (the problem onl
 
 ## 6. File
 
-- New issue: `gh issue create -R Thinato/karazhan --label feedback --title "<kind>: <short summary>" --body-file <file>`. Write the body to a temp file outside the worktree first. End the body with `Feedback keys: <key>, <key>`.
-- Existing issue: `gh issue comment <number> -R Thinato/karazhan --body "+N more reports (karazhan feedback key <key>), last on <date>, version <version>."` where N is the new reports (`seen_again` for a seen-again row, otherwise `count`), plus one line if they add anything new, scrubbed the same way.
+- New issue: `gh issue create -R Thinato/karazhan --label feedback --title "<kind>: <short summary>" --body-file target/karazhan-prompts/<name>.md`. End the body with `Feedback keys: <key>, <key>`.
+- Existing issue: `gh issue comment <number> -R Thinato/karazhan --body-file target/karazhan-prompts/<name>.md` with the body "+N more reports (karazhan feedback key <key>), last on <date>, version <version>." where N is the new reports (`seen_again` for a seen-again row, otherwise `count`), plus one line if they add anything new, scrubbed the same way.
 
 Never add the `ready` label, or any label but `feedback`; never assign, close, edit or reopen an issue, open a PR, or touch the repo's code. The maintainers plan each issue.
 
