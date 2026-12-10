@@ -1,0 +1,290 @@
+use chrono::{DateTime, FixedOffset, Local};
+use serde_json::json;
+
+use super::resolve::resolve;
+use super::tools::{schema, state, str_arg, Args, Ctx, Tool, WORKTREE_ARG};
+use crate::ipc::{AutomationOutcome, AutomationView};
+use crate::prompts::store::PromptStore;
+use crate::scheduler::config::Automation;
+use crate::ui::automations::{days_short, times};
+use crate::worktree::WorktreeStatus;
+
+pub fn tools() -> Vec<Tool> {
+    vec![
+        Tool {
+            name: "list_prompts",
+            description: "List the prompt library of each project (slug and title), read from <project>/.karazhan/prompts/.",
+            schema: schema(
+                json!({ "project": { "type": "string", "description": "Only this project." } }),
+                &[],
+            ),
+            read_only: true,
+            destructive: false,
+            call: list_prompts,
+        },
+        Tool {
+            name: "send_prompt",
+            description: "Send a prompt to the agent of another worktree, the same way the TUI's custom prompt does. Refuses the caller's own worktree and worktrees whose agent is running a turn.",
+            schema: schema(
+                json!({
+                    "worktree": { "type": "string", "description": WORKTREE_ARG },
+                    "prompt": { "type": "string", "description": "Prompt text." },
+                }),
+                &["worktree", "prompt"],
+            ),
+            read_only: false,
+            destructive: false,
+            call: send_prompt,
+        },
+        Tool {
+            name: "list_automations",
+            description: "List the scheduled automations: project, prompt, schedule, whether a `when` check gates it, next run, last fired and last outcome.",
+            schema: schema(json!({}), &[]),
+            read_only: true,
+            destructive: false,
+            call: list_automations,
+        },
+        Tool {
+            name: "run_automation",
+            description: "Run an automation now, ignoring its schedule but still checking its `when`. Starts a new worktree when it runs.",
+            schema: schema(
+                json!({ "name": { "type": "string", "description": "Automation name (see list_automations)." } }),
+                &["name"],
+            ),
+            read_only: false,
+            destructive: false,
+            call: run_automation,
+        },
+    ]
+}
+
+fn list_prompts(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
+    let project = str_arg(args, "project")?;
+    let (projects, _) = state(ctx)?;
+    let mut out = Vec::new();
+    for p in projects
+        .iter()
+        .filter(|p| project.is_none_or(|n| p.name == n))
+    {
+        let dir = p.path.join(".karazhan").join("prompts");
+        let mut prompts = PromptStore::new(&dir).load_all().unwrap_or_default();
+        prompts.sort_by(|a, b| a.slug.cmp(&b.slug));
+        out.push(format!("{} ({} prompts)", p.name, prompts.len()));
+        out.extend(prompts.iter().map(|x| format!("- {}: {}", x.slug, x.title)));
+    }
+    if out.is_empty() {
+        return Err(match project {
+            Some(name) => format!("unknown project `{name}`"),
+            None => "no projects".into(),
+        });
+    }
+    Ok(out.join("\n"))
+}
+
+fn send_prompt(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
+    let query = str_arg(args, "worktree")?.ok_or("`worktree` is required")?;
+    let prompt = str_arg(args, "prompt")?
+        .filter(|p| !p.trim().is_empty())
+        .ok_or("`prompt` is required")?;
+    let (_, worktrees) = state(ctx)?;
+    let me = ctx.me(&worktrees);
+    let v = resolve(query, &worktrees, me.as_deref())?;
+    if me.as_deref() == Some(v.path.as_path()) {
+        return Err("that is this session's own worktree; just do the work here".into());
+    }
+    match v.status {
+        WorktreeStatus::Running => {
+            return Err(format!(
+                "the agent in {} is running a turn; send again once it finishes",
+                v.path.display()
+            ))
+        }
+        WorktreeStatus::Deleting => return Err("that worktree is being deleted".into()),
+        _ => {}
+    }
+    let path = v.path.clone();
+    ctx.daemon
+        .send_prompt(&path, prompt)
+        .map_err(|e| e.to_string())
+}
+
+/// DISCLAIMER: a failed `when` is reported as "`when` exited with status N:
+/// <stderr tail>", and stderr can name the hosts or tokens in the command, so
+/// everything after the status is dropped, as is any copy of the command.
+fn scrub(text: &str, when: Option<&str>) -> String {
+    let mut text = match when.map(str::trim).filter(|w| !w.is_empty()) {
+        Some(cmd) => text.replace(cmd, "<when command>"),
+        None => text.to_string(),
+    };
+    if let Some(i) = text.find("`when` ") {
+        if let Some(j) = text[i..].find(": ") {
+            text.truncate(i + j);
+            text.push_str(" (output hidden)");
+        }
+    }
+    text
+}
+
+fn rule<'a>(rules: &'a [Automation], name: &str) -> Option<&'a Automation> {
+    rules.iter().find(|r| r.name == name)
+}
+
+fn automations_text(views: &[AutomationView], rules: &[Automation]) -> String {
+    if views.is_empty() {
+        return "no automations configured ([[automations]] in the global config.toml)".into();
+    }
+    let time = |t: Option<DateTime<FixedOffset>>| {
+        t.map_or("-".to_string(), |t| {
+            t.with_timezone(&Local)
+                .format("%a %Y-%m-%d %H:%M")
+                .to_string()
+        })
+    };
+    views
+        .iter()
+        .map(|v| {
+            let r = rule(rules, &v.name);
+            let mut line = format!(
+                "- {} [{}] {}",
+                v.name,
+                v.project,
+                if v.enabled { "enabled" } else { "disabled" }
+            );
+            if let Some(r) = r {
+                line += &format!(
+                    " prompt={} schedule={} at {}",
+                    r.prompt,
+                    days_short(&r.days),
+                    times(&r.at)
+                );
+                if r.when.is_some() {
+                    line += " gated by a `when` check";
+                }
+            }
+            line += &format!(
+                "\n  next run: {}  last fired: {}",
+                time(v.next_run),
+                time(v.last_fired)
+            );
+            if let Some(o) = &v.last_outcome {
+                let when = r.and_then(|r| r.when.as_deref());
+                line += &format!(
+                    "\n  last outcome: {} ({})",
+                    scrub(o, when),
+                    time(v.last_outcome_at)
+                );
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn list_automations(ctx: &mut Ctx, _: &Args) -> Result<String, String> {
+    let views = ctx.daemon.automations().map_err(|e| e.to_string())?;
+    Ok(automations_text(&views, &ctx.rules))
+}
+
+fn outcome_text(
+    name: &str,
+    outcome: &AutomationOutcome,
+    when: Option<&str>,
+) -> Result<String, String> {
+    match outcome {
+        AutomationOutcome::Started => Ok(format!(
+            "{name}: started; its worktree is being created (see list_worktrees)"
+        )),
+        AutomationOutcome::ConditionNotMet(why) => Ok(format!(
+            "{name}: not started, condition not met: {}",
+            scrub(why, when)
+        )),
+        AutomationOutcome::Error(why) => Err(format!("{name}: {}", scrub(why, when))),
+    }
+}
+
+fn run_automation(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
+    let name = str_arg(args, "name")?
+        .filter(|n| !n.trim().is_empty())
+        .ok_or("`name` is required")?;
+    let outcome = ctx.daemon.run_automation(name).map_err(|e| e.to_string())?;
+    let when = rule(&ctx.rules, name).and_then(|r| r.when.as_deref());
+    outcome_text(name, &outcome, when)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WHEN: &str = "curl -sf https://ci.internal.example/health";
+
+    fn rules() -> Vec<Automation> {
+        let raw = crate::scheduler::config::AutomationRule {
+            name: "scout".into(),
+            project: "core".into(),
+            prompt: "scout".into(),
+            days: vec![
+                "mon".into(),
+                "tue".into(),
+                "wed".into(),
+                "thu".into(),
+                "fri".into(),
+            ],
+            at: vec!["09:00".into()],
+            when: Some(WHEN.into()),
+            ..Default::default()
+        };
+        crate::scheduler::config::compile(&[raw])
+    }
+
+    #[test]
+    fn automation_list_never_shows_the_when_command_or_its_output() {
+        let views = [AutomationView {
+            name: "scout".into(),
+            project: "core".into(),
+            enabled: true,
+            next_run: None,
+            last_fired: None,
+            last_outcome: Some(format!(
+                "manual run: condition not met: `when` exited with status 6: curl: (6) Could not resolve host: ci.internal.example ({WHEN})"
+            )),
+            last_outcome_at: None,
+        }];
+        let text = automations_text(&views, &rules());
+        assert!(!text.contains("ci.internal.example"), "{text}");
+        assert!(text.contains("gated by a `when` check"), "{text}");
+        assert!(text.contains("schedule=weekdays at 09:00"), "{text}");
+        assert!(
+            text.contains("`when` exited with status 6 (output hidden)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn run_outcomes_map_to_results_and_errors() {
+        let ok = outcome_text("scout", &AutomationOutcome::Started, Some(WHEN)).unwrap();
+        assert!(ok.contains("started"));
+        let gated = outcome_text(
+            "scout",
+            &AutomationOutcome::ConditionNotMet(format!("`when` exited with status 1: {WHEN}")),
+            Some(WHEN),
+        )
+        .unwrap();
+        assert!(gated.contains("condition not met: `when` exited with status 1"));
+        assert!(!gated.contains("ci.internal.example"), "{gated}");
+        let err = outcome_text(
+            "nope",
+            &AutomationOutcome::Error("unknown automation".into()),
+            None,
+        );
+        assert_eq!(err.unwrap_err(), "nope: unknown automation");
+    }
+
+    #[test]
+    fn scrub_hides_a_command_copy_even_without_the_when_prefix() {
+        assert_eq!(
+            scrub(&format!("error: {WHEN} failed"), Some(WHEN)),
+            "error: <when command> failed"
+        );
+        assert_eq!(scrub("started", None), "started");
+    }
+}

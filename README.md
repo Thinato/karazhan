@@ -488,11 +488,18 @@ sessions. Its log is `mcp.log` next to the daemon socket.
 | `rename_worktree` | `worktree`, `name` |
 | `new_worktree` | `project` plus either `prompt` (a library slug) or `body` (text); starts the agent and returns the new worktree |
 | `remove_worktree` | deletes a worktree; refuses the root checkout, the caller's own worktree, a worktree whose agent is running or that is already being deleted, one with an open terminal session (every worktree karazhan creates starts with one; close it with the TUI first), and any worktree with uncommitted changes or commits on no remote (unless its PR is merged) |
+| `list_prompts` | each project's prompt library (optional `project`): slug and title |
+| `send_prompt` | `worktree`, `prompt`; same as the TUI's custom prompt (`c`). Refuses the caller's own worktree and one whose agent is running a turn. Says whether the agent picked it up within 5s, or why the daemon refused (e.g. claude is waiting on a dialog) |
+| `list_automations` | every automation: project, prompt, schedule, whether a `when` check gates it, next run, last fired, last outcome. Never the `when` command or its output |
+| `run_automation` | `name`; runs it now like `karazhan automations run`, still checking `when` |
 
 A `worktree` argument is a full path, a folder name, a short id (the first 8
 characters of the folder's uuid), an exact name, or `self`. `self` is the
 worktree in `KARAZHAN_WORKTREE`, which karazhan sets in the terminals it
-starts; `get_worktree` and `rename_worktree` default to it. A name or id that
+starts; without it, the known worktree that holds the directory the server was
+started in (Claude starts it in the session's directory), so a user-scope
+`karazhan` server knows its worktree too. `get_worktree` and `rename_worktree`
+default to it. A name or id that
 matches several worktrees is an error that lists them.
 
 ### State & logs

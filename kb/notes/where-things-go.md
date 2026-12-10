@@ -19,7 +19,7 @@ Planning a change, or splitting a feature into issues that can be built in paral
 | `prompts` | `src/prompts/*`, `.karazhan/prompts/` |
 | `hooks` | `src/hooks.rs` |
 | `scheduler` | `src/scheduler/*` (new) |
-| `mcp` | `src/mcp/*` (`karazhan mcp` stdio server: JSON-RPC in `mod.rs`, tool table in `tools.rs`, worktree matching in `resolve.rs`, daemon socket in `socket.rs`) |
+| `mcp` | `src/mcp/*` (`karazhan mcp` stdio server: JSON-RPC in `mod.rs`, tool table in `tools.rs` (prompt and automation tools in `automations.rs`), worktree matching in `resolve.rs`, daemon socket in `socket.rs`) |
 | config (shared) | `src/config.rs` (global `~/.config/karazhan/config.toml`), `src/project_config.rs` (`<repo>/.karazhan/config.toml`), `.karazhan/config.example.toml` |
 | `infrastructure` | `.github/*`, `scripts/*`, `CONTRIBUTING.md`, `kb/notes/*`, `Cargo.toml` |
 

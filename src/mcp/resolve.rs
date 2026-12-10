@@ -2,6 +2,8 @@ use std::path::Path;
 
 use crate::ipc::WorktreeView;
 
+pub const NOT_INSIDE: &str = "not running inside karazhan (KARAZHAN_WORKTREE is not set and the current directory is in no known worktree)";
+
 pub fn folder(view: &WorktreeView) -> String {
     view.path
         .file_name()
@@ -24,7 +26,7 @@ pub fn resolve<'a>(
 ) -> Result<&'a WorktreeView, String> {
     if query == "self" {
         let Some(me) = self_path else {
-            return Err("not running inside karazhan (KARAZHAN_WORKTREE is not set)".into());
+            return Err(NOT_INSIDE.into());
         };
         return worktrees.iter().find(|v| v.path == me).ok_or_else(|| {
             format!(
