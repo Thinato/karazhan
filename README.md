@@ -46,12 +46,14 @@ cd /path/to/your/project
 karazhan
 ```
 
-You land in one of two views, toggled with `Tab`:
+The top bar is a row of tabs, each with a live count: **Worktrees · Running · Needs you · CI failing · Automations · Library**, with the next automation run on the right. `Tab` / `Shift-Tab` cycle them. You start on Worktrees.
 
-- **Library** — browse and manage your prompts. Hit `Enter` on a prompt to spawn a worktree that runs it.
-- **Grid** — the worktree list (70 columns wide by default) beside the selected worktree's terminal. Navigate with `j`/`k`, fire commands at the selection, watch status change live.
+- **Worktrees** — the worktree list (70 columns wide by default) beside the selected worktree's terminal. Navigate with `j`/`k`, fire commands at the selection, watch status change live. `z` folds or unfolds the selected project (a folded project is one `▸ name … n` line).
+- **Running** / **CI failing** — the same list, showing only worktrees whose agent is running, or whose CI is failing.
+- **Needs you** / **Automations** — not built yet.
+- **Library** — browse and manage your prompts, with a preview of the selected prompt file on the right. Hit `Enter` on a prompt to spawn a worktree that runs it.
 
-The Grid view has a top bar with counts (worktrees, running, needs you, CI failing) and the next automation run, and a footer with the mode (`NAV` for the list, `TERM` for the terminal), key hints and status messages. Each worktree is one row:
+The footer shows the mode (`NAV` for the list, `TERM` for the terminal), the current tab's key hints and status messages. Each worktree is one row:
 
 ```
 › ⠋ wide list layout           5e6f7a8b   #33      ⟳                4m
@@ -60,7 +62,7 @@ The Grid view has a top bar with counts (worktrees, running, needs you, CI faili
 
 selection marker, status glyph, name, folder id (`root` for the main checkout, whose branch takes the PR column), PR (`#n`, `merged`, `closed` or `—`), CI (`✓` passing, `✗` failing, `⟳` running), `!n` unresolved review comments, and time since the last change. A running agent adds a dim line with what it is doing. A `◆` in the marker column means that worktree's terminal rang the bell.
 
-Below 150 columns the Grid view switches to a compact layout, live as you resize: the list becomes a 31-column tree (glyph, name, and age, or `!n` when the PR has unresolved comments), and a 4-line strip above the terminal shows the selected worktree:
+Below 150 columns the worktree tabs switch to a compact layout, live as you resize: the list becomes a 31-column tree (glyph, name, and age, or `!n` when the PR has unresolved comments), and a 4-line strip above the terminal shows the selected worktree:
 
 ```
 ◆ compact layout  needs review
@@ -79,14 +81,14 @@ Press `?` any time for the in-app keybinding overlay, or `Ctrl-p` for the comman
 
 | Key | Action |
 |---|---|
-| `Tab` | Switch between Library and Grid |
+| `Tab` / `Shift-Tab` | Next / previous tab |
 | `Ctrl-p` | Open command palette |
 | `?` | Toggle help overlay |
 | `A` | Add a project (register another git repo) |
 | `q` / `Ctrl-C` | Quit the TUI (daemon keeps running) |
 | `Q` | Stop the daemon, then quit |
 
-**Library view**
+**Library tab**
 
 | Key | Action |
 |---|---|
@@ -97,12 +99,13 @@ Press `?` any time for the in-app keybinding overlay, or `Ctrl-p` for the comman
 | `e` | Edit selected prompt in `$EDITOR` |
 | `r` | Reload prompts from disk (pick up new ones) |
 
-**Grid view**
+**Worktrees, Running and CI failing tabs**
 
 | Key | Action |
 |---|---|
 | `j` / `k` | Move selection down / up (arrows work too) |
 | `g` / `G` | Jump to first / last worktree |
+| `z` | Fold / unfold the selected project |
 | `<n>G` | Jump to worktree at index `n` (e.g. `3G`) |
 | `c` | Run a custom free-text prompt on the selection |
 | `p` | Address all open PR review comments |
@@ -174,8 +177,8 @@ cd karazhan
 cargo install --path .
 ```
 
-On startup karazhan asks GitHub for the latest release, and the Grid view's
-top bar shows `karazhan vX.Y.Z available` when it's newer. Nothing is
+On startup karazhan asks GitHub for the latest release, and the right end
+of the tab bar shows `karazhan vX.Y.Z available` when it's newer. Nothing is
 downloaded; update the way you installed.
 
 Or run without installing:

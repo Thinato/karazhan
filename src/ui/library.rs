@@ -7,12 +7,17 @@
 //! `.karazhan/prompts/` by hand if you still want them.
 
 use ratatui::{
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph},
+    widgets::{Block, BorderType, Borders, Paragraph, Wrap},
     Frame,
 };
+
+use crate::ui::grid::{cut_spans, header_line, pad, scroll_offset};
+
+const SLUG_W: usize = 22;
+const TITLE_W: usize = 36;
 
 use crate::ipc::ProjectInfo;
 use crate::prompts::{model::slugify, Prompt, PromptStore};
@@ -111,6 +116,7 @@ pub struct LibraryView {
     pub status: Option<String>,
     /// Project index chosen for a pending new prompt (set in `NewPrompt`).
     new_prompt_project: Option<usize>,
+    scroll: usize,
 }
 
 impl LibraryView {
@@ -125,6 +131,7 @@ impl LibraryView {
             input: String::new(),
             status: None,
             new_prompt_project: None,
+            scroll: 0,
         }
     }
 
@@ -433,175 +440,133 @@ impl LibraryView {
     // Render
     // -----------------------------------------------------------------------
 
-    pub fn render(&mut self, frame: &mut Frame) {
-        let area = frame.area();
+    pub fn render_tab(&mut self, frame: &mut Frame, list: Rect, preview: Rect) {
+        let [filter, rest] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(list);
+        frame.render_widget(self.filter_line(), filter);
+        if self.mode == LibraryMode::NewPromptProject {
+            self.render_project_pick(frame, rest);
+        } else {
+            self.render_prompt_list(frame, rest);
+        }
+        self.render_preview(frame, preview);
+    }
 
-        // Split into: list area + bottom bar.
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(3), Constraint::Length(3)])
-            .split(area);
+    fn filter_line(&self) -> Line<'static> {
+        if self.mode == LibraryMode::Filter {
+            Line::from(vec![
+                Span::styled("/ ", Style::default().fg(Color::Yellow)),
+                Span::raw(format!("{}█", self.input)),
+            ])
+        } else {
+            Line::styled("/ filter", Style::default().fg(Color::DarkGray))
+        }
+    }
 
-        let title = match &self.mode {
-            LibraryMode::Filter => format!(" karazhan — filter: {} ", self.input),
-            _ => " karazhan — prompt library ".to_string(),
-        };
+    fn render_prompt_list(&mut self, frame: &mut Frame, area: Rect) {
+        if self.projects.is_empty() {
+            frame.render_widget(
+                Paragraph::new(" No projects.  Add one with `A`.")
+                    .style(Style::default().fg(Color::DarkGray)),
+                area,
+            );
+            return;
+        }
+        let (lines, selected) = self.list_lines(area.width as usize);
+        self.scroll = scroll_offset(self.scroll, selected, lines.len(), area.height as usize);
+        frame.render_widget(Paragraph::new(lines).scroll((self.scroll as u16, 0)), area);
+    }
 
-        let list_block = Block::default()
+    fn list_lines(&self, width: usize) -> (Vec<Line<'static>>, (usize, usize)) {
+        let mut lines = Vec::new();
+        let mut selected_lines = (0, 0);
+        for (pi, proj) in self.projects.iter().enumerate() {
+            let header = lines.len();
+            let rows: Vec<usize> = (0..self.flat.len())
+                .filter(|&i| self.flat[i].project == pi)
+                .collect();
+            lines.push(header_line(
+                &proj.name,
+                None,
+                rows.len(),
+                false,
+                false,
+                width,
+            ));
+            if rows.is_empty() {
+                lines.push(Line::styled(
+                    "   (no prompts)",
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            for (local, fi) in rows.into_iter().enumerate() {
+                let prompt = &proj.prompts[self.flat[fi].prompt];
+                let selected = self.selected == Some(fi);
+                if selected {
+                    let start = if local == 0 { header } else { lines.len() };
+                    selected_lines = (start, lines.len());
+                }
+                lines.push(prompt_row(&prompt.slug, &prompt.title, selected, width));
+            }
+        }
+        (lines, selected_lines)
+    }
+
+    fn render_preview(&self, frame: &mut Frame, area: Rect) {
+        let [body, hint] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+        let path = self.selected_prompt_path();
+        let title = path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| format!(" {} ", n.to_string_lossy()))
+            .unwrap_or_else(|| " preview ".to_string());
+        let block = Block::default()
             .title(title)
             .title_alignment(Alignment::Center)
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Cyan));
-
-        if self.mode == LibraryMode::NewPromptProject {
-            self.render_project_pick(frame, chunks[0], list_block);
-        } else {
-            self.render_prompt_list(frame, chunks[0], list_block);
-        }
-
-        // ---- Bottom bar ----
-        let bottom_text = match &self.mode {
-            LibraryMode::Normal => self
-                .status
-                .as_deref()
-                .unwrap_or("j/k: move  /: filter  n: new  e: edit  q: quit")
-                .to_string(),
-            LibraryMode::Filter => {
-                format!("filter: {}█  Esc: clear", self.input)
-            }
-            LibraryMode::NewPromptProject => {
-                "pick a project for the new prompt  Enter: select  Esc: cancel".to_string()
-            }
-            LibraryMode::NewPrompt => {
-                format!(
-                    "new prompt title: {}█  Enter: confirm  Esc: cancel",
-                    self.input
-                )
-            }
-        };
-
-        let bottom_block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::DarkGray));
-
-        let bottom = Paragraph::new(bottom_text)
-            .block(bottom_block)
-            .alignment(Alignment::Left);
-
-        frame.render_widget(bottom, chunks[1]);
+        let lines = match path.map(std::fs::read_to_string) {
+            None => vec![Line::styled(
+                "no prompt selected",
+                Style::default().fg(Color::DarkGray),
+            )],
+            Some(Err(e)) => vec![Line::styled(
+                format!("could not read the prompt: {e}"),
+                Style::default().fg(Color::Red),
+            )],
+            Some(Ok(text)) => preview_lines(&text),
+        };
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(block)
+                .wrap(Wrap { trim: false }),
+            body,
+        );
+        frame.render_widget(
+            Line::styled(
+                " ⏎ new worktree · e edit · n new prompt · r reload",
+                Style::default().fg(Color::DarkGray),
+            ),
+            hint,
+        );
     }
 
-    /// Render the grouped-by-project prompt list with a flat selection highlight.
-    fn render_prompt_list(&mut self, frame: &mut Frame, area: Rect, block: Block) {
-        if self.projects.is_empty() {
-            let msg = Paragraph::new(" No projects.  Add one with `A`.")
-                .block(block)
-                .style(Style::default().fg(Color::DarkGray));
-            frame.render_widget(msg, area);
-            return;
-        }
-
-        // Build list items grouped by project: a header + divider per project,
-        // then its (filtered) prompts.  Track which list rows correspond to a
-        // flat selection index so the highlight lands on the right prompt.
-        let mut items: Vec<ListItem> = Vec::new();
-        let mut row_to_flat: Vec<Option<usize>> = Vec::new();
-        let inner_w = area.width.saturating_sub(2) as usize;
-
-        let mut flat_idx = 0usize;
-        for (pi, proj) in self.projects.iter().enumerate() {
-            items.push(project_header_item(&proj.name, inner_w));
-            row_to_flat.push(None);
-
-            let proj_rows: Vec<usize> = self
-                .flat
+    fn render_project_pick(&mut self, frame: &mut Frame, area: Rect) {
+        let cursor = self.new_prompt_project_cursor();
+        let width = area.width as usize;
+        let mut lines = vec![Line::styled(
+            "pick a project for the new prompt",
+            Style::default().fg(Color::DarkGray),
+        )];
+        lines.extend(
+            self.projects
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.project == pi)
-                .map(|(i, _)| i)
-                .collect();
-
-            if proj_rows.is_empty() {
-                items.push(ListItem::new(Line::from(Span::styled(
-                    "   (no prompts)",
-                    Style::default().fg(Color::DarkGray),
-                ))));
-                row_to_flat.push(None);
-                continue;
-            }
-
-            for fi in proj_rows {
-                let prompt = &proj.prompts[self.flat[fi].prompt];
-                let tags_str = if prompt.tags.is_empty() {
-                    String::new()
-                } else {
-                    format!("  [{}]", prompt.tags.join(", "))
-                };
-                items.push(ListItem::new(Line::from(vec![
-                    Span::styled(
-                        format!("  {}", prompt.title),
-                        Style::default().fg(Color::White),
-                    ),
-                    Span::styled(tags_str, Style::default().fg(Color::DarkGray)),
-                ])));
-                row_to_flat.push(Some(fi));
-                flat_idx += 1;
-            }
-        }
-        let _ = flat_idx;
-
-        // Map the flat selection to a list-row index for the highlight.
-        let selected_row = self
-            .selected
-            .and_then(|sel| row_to_flat.iter().position(|r| *r == Some(sel)));
-        let mut list_state = ListState::default();
-        list_state.select(selected_row);
-
-        let list = List::new(items)
-            .block(block)
-            .highlight_style(
-                Style::default()
-                    .bg(Color::DarkGray)
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .highlight_symbol("> ");
-
-        frame.render_stateful_widget(list, area, &mut list_state);
-    }
-
-    /// Render the project-pick step for a new prompt.
-    fn render_project_pick(&mut self, frame: &mut Frame, area: Rect, block: Block) {
-        let cursor = self.new_prompt_project_cursor();
-        let items: Vec<ListItem> = self
-            .projects
-            .iter()
-            .map(|p| {
-                ListItem::new(Line::from(Span::styled(
-                    p.name.clone(),
-                    Style::default().fg(Color::White),
-                )))
-            })
-            .collect();
-
-        let mut list_state = ListState::default();
-        if !self.projects.is_empty() {
-            list_state.select(Some(cursor.min(self.projects.len() - 1)));
-        }
-
-        let list = List::new(items)
-            .block(block)
-            .highlight_style(
-                Style::default()
-                    .bg(Color::DarkGray)
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .highlight_symbol("> ");
-
-        frame.render_stateful_widget(list, area, &mut list_state);
+                .map(|(i, p)| prompt_row(&p.name, "", i == cursor, width)),
+        );
+        frame.render_widget(Paragraph::new(lines), area);
     }
 }
 
@@ -611,29 +576,56 @@ impl Default for LibraryView {
     }
 }
 
-/// A project header list item: name + a `─`-filled divider spanning the width.
-fn project_header_item(name: &str, width: usize) -> ListItem<'static> {
-    let label = format!(" {name} ");
-    let rule_len = width.saturating_sub(label.chars().count());
-    let rule: String = "─".repeat(rule_len);
-    ListItem::new(Line::from(vec![
+fn prompt_row(slug: &str, title: &str, selected: bool, width: usize) -> Line<'static> {
+    let base = if selected {
+        Style::default().bg(Color::DarkGray)
+    } else {
+        Style::default()
+    };
+    let marker = if selected { "› " } else { "  " };
+    let spans = vec![
+        Span::styled(marker, base.fg(Color::White).add_modifier(Modifier::BOLD)),
         Span::styled(
-            label,
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            format!("{} ", pad(slug, SLUG_W)),
+            if selected {
+                base.fg(Color::White).add_modifier(Modifier::BOLD)
+            } else {
+                base
+            },
         ),
-        Span::styled(rule, Style::default().fg(Color::DarkGray)),
-    ]))
+        Span::styled(pad(title, TITLE_W), base.fg(Color::Gray)),
+    ];
+    let mut spans = cut_spans(spans, width);
+    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    spans.push(Span::styled(" ".repeat(width.saturating_sub(used)), base));
+    Line::from(spans)
+}
+
+fn preview_lines(text: &str) -> Vec<Line<'static>> {
+    let mut in_frontmatter = false;
+    text.lines()
+        .map(|line| {
+            let fence = line.trim() == "+++";
+            let style = if fence || in_frontmatter {
+                Style::default().fg(Color::Cyan)
+            } else {
+                Style::default()
+            };
+            if fence {
+                in_frontmatter = !in_frontmatter;
+            }
+            Line::styled(line.to_string(), style)
+        })
+        .collect()
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Build a `ProjectInfo` over a fresh temp dir, saving the given prompts
     /// into `<dir>/.karazhan/prompts/`.  Returns the tempdir guard + info.
-    fn project_with(name: &str, slugs: &[&str]) -> (tempfile::TempDir, ProjectInfo) {
+    pub(crate) fn project_with(name: &str, slugs: &[&str]) -> (tempfile::TempDir, ProjectInfo) {
         let dir = tempfile::tempdir().expect("tempdir");
         let info = ProjectInfo {
             name: name.to_string(),
