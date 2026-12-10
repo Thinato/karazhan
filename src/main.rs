@@ -3,6 +3,7 @@ pub mod client;
 mod commands;
 mod config;
 pub mod daemon;
+mod feedback;
 mod hooks;
 pub mod ipc;
 mod mcp;
@@ -68,6 +69,27 @@ enum Command {
     },
     /// Serve karazhan's worktree tools over MCP on stdio (never starts the daemon)
     Mcp,
+    /// Show the feedback inbox: untriaged reports and triaged ones seen again
+    Feedback {
+        /// Also show reports already triaged
+        #[arg(long)]
+        all: bool,
+        /// Print JSON (for a triage automation)
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<FeedbackAction>,
+    },
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum FeedbackAction {
+    /// Record a report as triaged into an issue, or as kept local
+    Mark {
+        key: String,
+        /// The issue url, or `local`
+        target: String,
+    },
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -163,6 +185,16 @@ fn main() -> Result<()> {
             return client::automations(action.map(|AutomationsAction::Run { name }| name));
         }
         Some(Command::Mcp) => return mcp::run(),
+        Some(Command::Feedback { all, json, action }) => {
+            let store = feedback::Store::default_location()
+                .ok_or_else(|| anyhow::anyhow!("neither XDG_STATE_HOME nor HOME is set"))?;
+            let out = match action {
+                Some(FeedbackAction::Mark { key, target }) => store.mark(&key, &target),
+                None => feedback::cli_list(&store, all, json),
+            };
+            println!("{}", out.map_err(anyhow::Error::msg)?);
+            return Ok(());
+        }
         None => {}
     }
 

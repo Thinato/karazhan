@@ -14,6 +14,10 @@ use crate::ipc::{
 };
 use crate::worktree::WorktreeStatus;
 
+#[derive(Debug, thiserror::Error)]
+#[error("the daemon reported: {0}")]
+pub struct DaemonRefused(pub String);
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// DISCLAIMER: unlike `client::connect`, this never starts or restarts the
@@ -164,7 +168,7 @@ impl Daemon for Socket {
                 SupervisorMsg::Error {
                     worktree_path: None,
                     message,
-                } => Some(Err(anyhow!("the daemon reported: {message}"))),
+                } => Some(Err(DaemonRefused(message.clone()).into())),
                 _ => None,
             },
         )?;
@@ -214,7 +218,7 @@ impl Daemon for Socket {
                 SupervisorMsg::Error {
                     worktree_path: Some(p),
                     message,
-                } if p == path => Some(Err(anyhow!("the daemon reported: {message}"))),
+                } if p == path => Some(Err(DaemonRefused(message.clone()).into())),
                 _ => None,
             },
         )?;
@@ -280,7 +284,7 @@ impl Daemon for Socket {
                 SupervisorMsg::Error {
                     worktree_path: Some(p),
                     message,
-                } if p == path => Some(Err(anyhow!("the daemon reported: {message}"))),
+                } if p == path => Some(Err(DaemonRefused(message.clone()).into())),
                 _ => None,
             },
         )?;

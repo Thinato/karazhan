@@ -31,6 +31,45 @@ pub struct Ctx {
     pub self_path: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
     pub config_path: Option<PathBuf>,
+    pub feedback: Option<crate::feedback::Store>,
+}
+
+/// DISCLAIMER: only `Internal` (karazhan itself broke: the daemon unreachable
+/// or silent, an unexpected reply, a file it could not read or write) goes to
+/// the feedback inbox. `Refused` is the tool working: bad arguments, a guard
+/// saying no, or the daemon declining.
+#[derive(Debug, PartialEq)]
+pub enum ToolError {
+    Refused(String),
+    Internal(String),
+}
+
+impl ToolError {
+    pub fn text(&self) -> &str {
+        match self {
+            ToolError::Refused(t) | ToolError::Internal(t) => t,
+        }
+    }
+}
+
+impl From<String> for ToolError {
+    fn from(text: String) -> Self {
+        ToolError::Refused(text)
+    }
+}
+
+impl From<&str> for ToolError {
+    fn from(text: &str) -> Self {
+        ToolError::Refused(text.to_string())
+    }
+}
+
+pub(super) fn daemon_error(e: anyhow::Error) -> ToolError {
+    if e.is::<super::socket::DaemonRefused>() {
+        ToolError::Refused(e.to_string())
+    } else {
+        ToolError::Internal(e.to_string())
+    }
 }
 
 impl Ctx {
@@ -51,7 +90,7 @@ impl Ctx {
 }
 
 pub(super) type Args = Map<String, Value>;
-type Handler = fn(&mut Ctx, &Args) -> Result<String, String>;
+type Handler = fn(&mut Ctx, &Args) -> Result<String, ToolError>;
 
 pub struct Tool {
     pub name: &'static str,
@@ -165,6 +204,7 @@ pub fn tools() -> Vec<Tool> {
         },
     ];
     tools.extend(super::automations::tools());
+    tools.extend(super::feedback::tools());
     tools
 }
 
@@ -176,8 +216,8 @@ pub(super) fn str_arg<'a>(args: &'a Args, key: &str) -> Result<Option<&'a str>, 
     }
 }
 
-pub(super) fn state(ctx: &mut Ctx) -> Result<(Vec<ProjectInfo>, Vec<WorktreeView>), String> {
-    ctx.daemon.state().map_err(|e| e.to_string())
+pub(super) fn state(ctx: &mut Ctx) -> Result<(Vec<ProjectInfo>, Vec<WorktreeView>), ToolError> {
+    ctx.daemon.state().map_err(daemon_error)
 }
 
 fn ago(t: DateTime<Utc>, now: DateTime<Utc>) -> String {
@@ -257,7 +297,7 @@ fn detail(v: &WorktreeView, all: &[WorktreeView], now: DateTime<Utc>) -> String 
     out
 }
 
-fn list_projects(ctx: &mut Ctx, _: &Args) -> Result<String, String> {
+fn list_projects(ctx: &mut Ctx, _: &Args) -> Result<String, ToolError> {
     let (projects, worktrees) = state(ctx)?;
     if projects.is_empty() {
         return Ok("no projects (add one from the karazhan TUI)".into());
@@ -272,7 +312,7 @@ fn list_projects(ctx: &mut Ctx, _: &Args) -> Result<String, String> {
         .join("\n"))
 }
 
-fn list_worktrees(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
+fn list_worktrees(ctx: &mut Ctx, args: &Args) -> Result<String, ToolError> {
     let project = str_arg(args, "project")?;
     let status = str_arg(args, "status")?.map(status_key);
     let (_, worktrees) = state(ctx)?;
@@ -293,7 +333,7 @@ fn list_worktrees(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
     Ok(lines.join("\n"))
 }
 
-fn get_worktree(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
+fn get_worktree(ctx: &mut Ctx, args: &Args) -> Result<String, ToolError> {
     let query = str_arg(args, "worktree")?.unwrap_or("self");
     let (_, worktrees) = state(ctx)?;
     let me = ctx.me(&worktrees);
@@ -301,7 +341,7 @@ fn get_worktree(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
     Ok(detail(v, &worktrees, Utc::now()))
 }
 
-fn whoami(ctx: &mut Ctx, _: &Args) -> Result<String, String> {
+fn whoami(ctx: &mut Ctx, _: &Args) -> Result<String, ToolError> {
     let (_, worktrees) = state(ctx)?;
     let Some(me) = ctx.me(&worktrees) else {
         return Ok(NOT_INSIDE.into());
@@ -310,7 +350,7 @@ fn whoami(ctx: &mut Ctx, _: &Args) -> Result<String, String> {
     Ok(detail(v, &worktrees, Utc::now()))
 }
 
-fn rename_worktree(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
+fn rename_worktree(ctx: &mut Ctx, args: &Args) -> Result<String, ToolError> {
     let name = str_arg(args, "name")?
         .map(str::trim)
         .filter(|n| !n.is_empty())
@@ -319,13 +359,11 @@ fn rename_worktree(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
     let (_, worktrees) = state(ctx)?;
     let me = ctx.me(&worktrees);
     let v = resolve(query, &worktrees, me.as_deref())?;
-    ctx.daemon
-        .rename(&v.path, name)
-        .map_err(|e| e.to_string())?;
+    ctx.daemon.rename(&v.path, name).map_err(daemon_error)?;
     Ok(format!("renamed {} to \"{name}\"", v.path.display()))
 }
 
-fn new_worktree(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
+fn new_worktree(ctx: &mut Ctx, args: &Args) -> Result<String, ToolError> {
     let project = str_arg(args, "project")?.ok_or("`project` is required")?;
     let slug = str_arg(args, "prompt")?;
     let body = str_arg(args, "body")?.filter(|b| !b.trim().is_empty());
@@ -335,17 +373,14 @@ fn new_worktree(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
         .filter(|me| worktrees.iter().any(|v| v.path == *me));
     let Some(info) = projects.iter().find(|p| p.name == project) else {
         let names: Vec<&str> = projects.iter().map(|p| p.name.as_str()).collect();
-        return Err(format!(
-            "unknown project `{project}`; known: {}",
-            names.join(", ")
-        ));
+        return Err(format!("unknown project `{project}`; known: {}", names.join(", ")).into());
     };
     let (slug, body) = match (slug, body) {
         (Some(slug), None) => {
             let dir = info.path.join(".karazhan").join("prompts");
             let prompts = crate::prompts::store::PromptStore::new(&dir)
                 .load_all()
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| ToolError::Internal(e.to_string()))?;
             let p = prompts
                 .into_iter()
                 .find(|p| p.slug == slug)
@@ -358,7 +393,7 @@ fn new_worktree(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
     let v = ctx
         .daemon
         .create(project, slug, body, parent)
-        .map_err(|e| e.to_string())?;
+        .map_err(daemon_error)?;
     Ok(format!(
         "created; the agent is starting\n{}",
         summary_line(&v, 0, Utc::now())
@@ -397,17 +432,17 @@ pub fn remove_refusal(
     crate::scheduler::cleanup::unsaved_work(&v.path, v.pr_status == PrStatus::Merged)
 }
 
-fn remove_worktree(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
+fn remove_worktree(ctx: &mut Ctx, args: &Args) -> Result<String, ToolError> {
     let query = str_arg(args, "worktree")?.ok_or("`worktree` is required")?;
     let (projects, worktrees) = state(ctx)?;
     let me = ctx.me(&worktrees);
     let v = resolve(query, &worktrees, me.as_deref())?;
-    let sessions = ctx.daemon.sessions().map_err(|e| e.to_string())?;
+    let sessions = ctx.daemon.sessions().map_err(daemon_error)?;
     if let Some(why) = remove_refusal(v, &projects, me.as_deref(), &sessions) {
-        return Err(format!("refusing to remove {}: {why}", v.path.display()));
+        return Err(format!("refusing to remove {}: {why}", v.path.display()).into());
     }
     let path = v.path.clone();
-    ctx.daemon.remove(&path).map_err(|e| e.to_string())
+    ctx.daemon.remove(&path).map_err(daemon_error)
 }
 
 #[cfg(test)]
