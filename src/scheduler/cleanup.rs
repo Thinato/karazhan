@@ -35,6 +35,7 @@ pub async fn sweep(shared: &Arc<Shared>, now: DateTime<Utc>) {
         let projects = shared.projects.lock().await;
         projects.iter().map(|p| p.root.clone()).collect()
     };
+    let rules = super::rules(shared);
     let mut expired_paths = Vec::new();
     for root in roots {
         let Ok(st) = state::load(&root) else {
@@ -44,7 +45,7 @@ pub async fn sweep(shared: &Arc<Shared>, now: DateTime<Utc>) {
             let automation = wt
                 .automation
                 .as_ref()
-                .and_then(|name| shared.automations.iter().find(|a| &a.name == name));
+                .and_then(|name| rules.iter().find(|a| &a.name == name));
             if automation.is_some_and(|a| expired(&wt, a.keep_for, now)) {
                 let merged = wt.pr_status == PrStatus::Merged;
                 let name = wt.automation.unwrap_or_default();

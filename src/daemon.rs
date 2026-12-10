@@ -191,8 +191,9 @@ pub struct Shared {
     pub hooks: Vec<Hook>,
     /// Embedded terminal sessions.
     pub pty: PtyHost,
-    /// Validated global `[[automations]]`, read once at startup.
-    pub automations: Vec<scheduler::config::Automation>,
+    /// Validated global `[[automations]]`; the scheduler swaps them when the
+    /// config file changes.
+    pub automations: std::sync::RwLock<Vec<scheduler::config::Automation>>,
     /// Where automation last-fired state lives; `None` without a home dir.
     pub automations_state: Option<PathBuf>,
 }
@@ -215,7 +216,7 @@ impl Shared {
             pty: PtyHost::new(events.clone()),
             events,
             hooks,
-            automations,
+            automations: std::sync::RwLock::new(automations),
             automations_state: scheduler::state::default_path(),
         }
     }
@@ -5118,6 +5119,70 @@ mod tests {
             later.next_run.map(|t| t.naive_local()),
             Some(local_at(9, 0).naive_local() + chrono::Days::new(1)),
             "once catch-up is over the next run is tomorrow's"
+        );
+    }
+
+    #[tokio::test]
+    async fn config_reload_swaps_valid_automations_and_keeps_them_on_a_bad_edit() {
+        let f = scheduler_fixture("proj", None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let names = |shared: &Shared| -> Vec<String> {
+            scheduler::rules(shared)
+                .into_iter()
+                .map(|a| a.name)
+                .collect()
+        };
+        let mut seen = None;
+
+        scheduler::reload(&f.shared, &path, &mut seen);
+        assert_eq!(
+            names(&f.shared),
+            ["scout"],
+            "a missing file changes nothing"
+        );
+
+        let two = "[[automations]]\nname = \"scout\"\nproject = \"proj\"\nprompt = \"scout\"\nat = [\"09:00\"]\n\n[[automations]]\nname = \"late\"\nproject = \"proj\"\nprompt = \"scout\"\nat = [\"10:00\"]\n";
+        std::fs::write(&path, two).unwrap();
+        scheduler::reload(&f.shared, &path, &mut seen);
+        assert_eq!(names(&f.shared), ["scout", "late"]);
+        scheduler::tick(&f.shared, local_at(10, 1)).await;
+        assert_eq!(
+            scheduled_worktrees(&f.shared).await,
+            2,
+            "both slots fire after the reload"
+        );
+
+        let mut events = f.shared.events.subscribe();
+        let bad = two.replace("at = [\"10:00\"]", "at = [\"10:00\"]\ndays = [\"funday\"]");
+        std::fs::write(&path, bad).unwrap();
+        scheduler::reload(&f.shared, &path, &mut seen);
+        assert_eq!(
+            names(&f.shared),
+            ["scout", "late"],
+            "a bad edit keeps the old rules"
+        );
+        match events.try_recv() {
+            Ok(SupervisorMsg::Error { message, .. }) => {
+                assert!(message.contains("unknown day `funday`"), "{message}");
+                assert!(
+                    message.contains("keeping the previous automations"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected an Error event, got {other:?}"),
+        }
+        scheduler::reload(&f.shared, &path, &mut seen);
+        assert!(
+            events.try_recv().is_err(),
+            "an unchanged file is not re-read"
+        );
+
+        std::fs::write(&path, "poll_interval_secs = 45\n").unwrap();
+        scheduler::reload(&f.shared, &path, &mut seen);
+        assert!(
+            names(&f.shared).is_empty(),
+            "removing every automation applies"
         );
     }
 

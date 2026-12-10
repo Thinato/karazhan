@@ -7,8 +7,8 @@ mod slot;
 pub mod state;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, FixedOffset, Local};
 
@@ -20,14 +20,59 @@ use config::Automation;
 const TICK: Duration = Duration::from_secs(30);
 const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
 
-/// Start the scheduler loop (fire due automations every 30 s, clean up
-/// finished automation worktrees hourly) if any automation is configured.
-/// It exits once `shutdown_rx` turns true.
-pub fn spawn(shared: Arc<Shared>, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
-    if shared.automations.is_empty() {
+pub(crate) fn rules(shared: &Shared) -> Vec<Automation> {
+    shared
+        .automations
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// DISCLAIMER: the length is part of the stamp because an mtime can repeat
+/// within its resolution on some filesystems.
+pub(crate) type Stamp = (SystemTime, u64);
+
+pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// DISCLAIMER: a missing file keeps the current rules, because editors that
+/// save by renaming leave a moment with no file; deleting the config only takes
+/// effect at the next daemon start.
+pub(crate) fn reload(shared: &Shared, path: &Path, seen: &mut Option<Stamp>) {
+    let Some(now) = stamp(path) else {
+        return;
+    };
+    if *seen == Some(now) {
         return;
     }
-    let enabled = shared.automations.iter().filter(|a| a.enabled).count();
+    *seen = Some(now);
+    let parsed = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read the config: {e}"))
+        .and_then(|text| config::parse_strict(&text));
+    match parsed {
+        Ok(new) => {
+            tracing::info!(count = new.len(), "automations: config reloaded");
+            *shared
+                .automations
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = new;
+        }
+        Err(why) => shared.error(
+            None,
+            format!("automations: {why}; keeping the previous automations"),
+        ),
+    }
+}
+
+/// Start the scheduler loop: reload the config and fire due automations
+/// every 30 s, clean up finished automation worktrees hourly.  It exits once
+/// `shutdown_rx` turns true.
+pub fn spawn(shared: Arc<Shared>, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
+    let enabled = rules(&shared).iter().filter(|a| a.enabled).count();
+    let config_path = crate::config::Config::config_path();
+    let mut seen = config_path.as_deref().and_then(stamp);
     let Some(state_path) = shared.automations_state.as_deref() else {
         tracing::warn!("automations: cannot resolve a state dir (HOME unset), scheduler off");
         return;
@@ -44,8 +89,13 @@ pub fn spawn(shared: Arc<Shared>, mut shutdown_rx: tokio::sync::watch::Receiver<
         sweeper.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                _ = ticker.tick() => tick(&shared, Local::now()).await,
-                _ = sweeper.tick() => {
+                _ = ticker.tick() => {
+                    if let Some(path) = &config_path {
+                        reload(&shared, path, &mut seen);
+                    }
+                    tick(&shared, Local::now()).await;
+                }
+                _ = sweeper.tick(), if !rules(&shared).is_empty() => {
                     daemon::ensure_github_watcher();
                     cleanup::sweep(&shared, chrono::Utc::now()).await;
                 }
@@ -65,8 +115,12 @@ pub async fn tick(shared: &Arc<Shared>, now: DateTime<Local>) {
     let Some(state_path) = shared.automations_state.as_deref() else {
         return;
     };
+    let rules = rules(shared);
+    if rules.is_empty() {
+        return;
+    }
     let state = state::load(state_path);
-    for a in shared.automations.iter().filter(|a| a.enabled) {
+    for a in rules.iter().filter(|a| a.enabled) {
         let last_fired = state.get(&a.name).and_then(|e| e.last_fired);
         if let Some(slot) = slot::due(a, &now, last_fired) {
             let slot = Some(slot.fixed_offset());
@@ -82,8 +136,7 @@ pub fn list(shared: &Shared, now: DateTime<Local>) -> Vec<AutomationView> {
         .as_deref()
         .map(state::load)
         .unwrap_or_default();
-    shared
-        .automations
+    rules(shared)
         .iter()
         .map(|a| {
             let entry = state.get(&a.name);
@@ -108,7 +161,8 @@ pub fn list(shared: &Shared, now: DateTime<Local>) -> Vec<AutomationView> {
 /// Fire the automation `name` now, ignoring its schedule (and `enabled`) but
 /// still running its `when`.
 pub async fn run_now(shared: &Arc<Shared>, name: &str, now: DateTime<Local>) -> AutomationOutcome {
-    let Some(a) = shared.automations.iter().find(|a| a.name == name) else {
+    let rules = rules(shared);
+    let Some(a) = rules.iter().find(|a| a.name == name) else {
         return AutomationOutcome::Error("unknown automation".to_string());
     };
     let Some(state_path) = shared.automations_state.as_deref() else {

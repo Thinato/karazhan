@@ -276,6 +276,8 @@ pub struct App {
     dismissed: needs_you::Dismissed,
     automations_view: AutomationsView,
     rules: Vec<crate::scheduler::config::Automation>,
+    config_path: Option<PathBuf>,
+    rules_stamp: Option<crate::scheduler::Stamp>,
     /// Which Grid-view side receives keys.
     focus: Focus,
     /// The prefix key was pressed and the next key is a pane command.
@@ -302,6 +304,7 @@ impl App {
     pub fn new(
         event_rx: mpsc::Receiver<AppEvent>,
         config: Config,
+        config_path: Option<PathBuf>,
         client: SupervisorClient,
     ) -> Self {
         // The library starts empty and fills per-project on the first Snapshot
@@ -339,6 +342,8 @@ impl App {
             dismissed: needs_you::Dismissed::new(),
             automations_view: AutomationsView::default(),
             rules,
+            rules_stamp: config_path.as_deref().and_then(crate::scheduler::stamp),
+            config_path,
             focus: Focus::Nav,
             prefix_pending: false,
             prefix,
@@ -578,7 +583,7 @@ impl App {
 
         let msg = match status {
             Ok(s) if s.success() && config => {
-                "config saved; restart the daemon (Q) to apply it".into()
+                "config saved; the daemon applies it within 30s".into()
             }
             Ok(s) if s.success() => "prompt saved".to_string(),
             Ok(s) => format!("editor exited with status {s}"),
@@ -1910,6 +1915,25 @@ impl App {
     // App event handler (daemon → client)
     // -----------------------------------------------------------------------
 
+    /// DISCLAIMER: a config that fails to parse keeps the old rules without a
+    /// message, because the daemon already reports it.
+    fn refresh_rules(&mut self) {
+        let Some(path) = self.config_path.as_deref() else {
+            return;
+        };
+        let stamp = crate::scheduler::stamp(path);
+        if stamp.is_none() || stamp == self.rules_stamp {
+            return;
+        }
+        self.rules_stamp = stamp;
+        let parsed = std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| crate::scheduler::config::parse_strict(&text));
+        if let Ok(rules) = parsed {
+            self.rules = rules;
+        }
+    }
+
     fn handle_app_event(&mut self, event: AppEvent) {
         match event {
             AppEvent::Quit => {
@@ -2072,7 +2096,10 @@ impl App {
                 self.set_status(message);
             }
             AppEvent::UpdateAvailable(tag) => self.update_available = Some(tag),
-            AppEvent::Automations(automations) => self.automations = automations,
+            AppEvent::Automations(automations) => {
+                self.automations = automations;
+                self.refresh_rules();
+            }
             AppEvent::AutomationRun { name, outcome } => {
                 self.set_status(format!("{name}: {outcome}"));
                 self.automations_polled = None;
@@ -2114,9 +2141,45 @@ mod tests {
     fn grid_app() -> (App, mpsc::Receiver<ClientMsg>) {
         let (client, rx) = SupervisorClient::test_pair();
         let (_tx, event_rx) = mpsc::channel(1);
-        let mut app = App::new(event_rx, Config::default(), client);
+        let mut app = App::new(event_rx, Config::default(), None, client);
         app.tab = Tab::Worktrees;
         (app, rx)
+    }
+
+    #[test]
+    fn automations_poll_reloads_rules_when_the_config_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let entry = |name: &str| {
+            format!("[[automations]]\nname = \"{name}\"\nproject = \"p\"\nprompt = \"x\"\nat = [\"09:00\"]\n")
+        };
+        std::fs::write(&path, entry("scout")).unwrap();
+        let (client, _rx) = SupervisorClient::test_pair();
+        let (_tx, event_rx) = mpsc::channel(1);
+        let mut app = App::new(event_rx, Config::default(), Some(path.clone()), client);
+        let names = |app: &App| app.rules.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+
+        app.handle_app_event(AppEvent::Automations(Vec::new()));
+        assert!(
+            names(&app).is_empty(),
+            "the stamp taken at startup counts as loaded"
+        );
+
+        std::fs::write(&path, entry("scout") + "\n" + &entry("nightly")).unwrap();
+        app.handle_app_event(AppEvent::Automations(Vec::new()));
+        assert_eq!(names(&app), ["scout", "nightly"]);
+
+        std::fs::write(&path, entry("scout") + "days = [\"funday\"]\n").unwrap();
+        app.handle_app_event(AppEvent::Automations(Vec::new()));
+        assert_eq!(
+            names(&app),
+            ["scout", "nightly"],
+            "a bad config keeps the old rules"
+        );
+        assert_eq!(
+            app.status_message, None,
+            "the daemon reports it, not the TUI"
+        );
     }
 
     #[tokio::test]

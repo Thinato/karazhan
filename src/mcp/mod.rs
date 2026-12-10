@@ -1,4 +1,5 @@
 mod automations;
+mod edit;
 mod resolve;
 mod socket;
 mod tools;
@@ -25,7 +26,7 @@ pub fn run() -> Result<()> {
         daemon: Box::new(socket::Socket::new(crate::ipc::resolve_socket_path())?),
         self_path,
         cwd,
-        rules: crate::scheduler::config::compile(&crate::config::Config::load().automations),
+        config_path: crate::config::Config::config_path(),
     };
     serve(std::io::stdin().lock(), std::io::stdout().lock(), &mut ctx)
 }
@@ -221,7 +222,7 @@ mod tests {
             daemon: Box::new(fake),
             self_path: self_path.map(PathBuf::from),
             cwd: None,
-            rules: Vec::new(),
+            config_path: None,
         };
         (ctx, sent)
     }
@@ -367,7 +368,7 @@ mod tests {
             daemon: Box::new(fake),
             self_path: None,
             cwd: None,
-            rules: Vec::new(),
+            config_path: None,
         };
         let (err, text) = tool(
             &mut c2,
@@ -399,7 +400,7 @@ mod tests {
             daemon: Box::new(fake),
             self_path: None,
             cwd: Some("/repo/core/.wt/nested/src".into()),
-            rules: Vec::new(),
+            config_path: None,
         };
         let (_, text) = tool(&mut c, "whoami", json!({}));
         assert!(text.contains("Nested"), "{text}");
@@ -418,6 +419,88 @@ mod tests {
         assert!(
             tool(&mut c, "whoami", json!({})).1.contains("Linked"),
             "env wins"
+        );
+    }
+
+    #[test]
+    fn automation_edits_write_the_config_and_never_echo_when() {
+        let dir = tempfile::tempdir().unwrap();
+        let prompts = dir.path().join("core/.karazhan/prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::write(
+            prompts.join("scout.md"),
+            "+++\ntitle = \"Scout\"\n+++\nlook\n",
+        )
+        .unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "# mine\npoll_interval_secs = 45\n").unwrap();
+        let fake = Fake {
+            projects: vec![ProjectInfo {
+                name: "core".into(),
+                path: dir.path().join("core"),
+            }],
+            ..Fake::default()
+        };
+        let mut c = Ctx {
+            daemon: Box::new(fake),
+            self_path: None,
+            cwd: None,
+            config_path: Some(config.clone()),
+        };
+        let secret = "curl -sf https://ci.internal.example/health";
+        let (err, text) = tool(
+            &mut c,
+            "add_automation",
+            json!({
+                "name": "scout", "project": "core", "prompt": "scout", "at": ["09:00"], "when": secret
+            }),
+        );
+        assert!(!err, "{text}");
+        assert!(
+            text.contains("gated by a `when` check") && text.contains("within 30s"),
+            "{text}"
+        );
+        assert!(!text.contains("ci.internal.example"), "{text}");
+        let saved = std::fs::read_to_string(&config).unwrap();
+        assert!(saved.starts_with("# mine\npoll_interval_secs = 45\n") && saved.contains(secret));
+
+        let (err, text) = tool(
+            &mut c,
+            "update_automation",
+            json!({"name": "scout", "days": ["sat", "sun"]}),
+        );
+        assert!(
+            !err && text.contains("schedule=weekends at 09:00"),
+            "{text}"
+        );
+        assert!(!text.contains("ci.internal.example"), "{text}");
+
+        let (err, text) = tool(
+            &mut c,
+            "update_automation",
+            json!({"name": "scout", "project": "web"}),
+        );
+        assert!(err && text.contains("unknown project `web`"), "{text}");
+        let (err, text) = tool(
+            &mut c,
+            "add_automation",
+            json!({
+                "name": "other", "project": "core", "prompt": "nope", "at": ["09:00"]
+            }),
+        );
+        assert!(err && text.contains("no prompt `nope`"), "{text}");
+        assert!(std::fs::read_to_string(&config)
+            .unwrap()
+            .contains("project = \"core\""));
+
+        let (err, text) = tool(&mut c, "list_automations", json!({}));
+        assert!(!err && !text.contains("ci.internal.example"), "{text}");
+
+        let (err, text) = tool(&mut c, "remove_automation", json!({"name": "scout"}));
+        assert!(!err && text.contains("removed"), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "# mine\npoll_interval_secs = 45\n"
         );
     }
 
@@ -448,7 +531,7 @@ mod tests {
             daemon: Box::new(fake),
             self_path: None,
             cwd: None,
-            rules: Vec::new(),
+            config_path: None,
         };
         let (err, text) = tool(&mut c, "list_prompts", json!({}));
         assert!(!err);
@@ -498,7 +581,7 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 14);
         assert!(
             text(2).contains("Fix login") && text(2).contains("kara-1a2b3c4d"),
             "{}",

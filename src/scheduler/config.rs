@@ -62,11 +62,7 @@ pub fn compile(rules: &[AutomationRule]) -> Vec<Automation> {
     let mut out = Vec::new();
     for (i, rule) in rules.iter().enumerate() {
         let name = rule.name.trim();
-        let label = if name.is_empty() {
-            format!("automations[{i}]")
-        } else {
-            name.to_string()
-        };
+        let label = label(i, rule);
         match validate(rule) {
             Err(why) => tracing::warn!("automations: `{label}` {why} — skipped"),
             Ok(_) if !seen.insert(name.to_string()) => {
@@ -76,6 +72,37 @@ pub fn compile(rules: &[AutomationRule]) -> Vec<Automation> {
         }
     }
     out
+}
+
+fn label(i: usize, rule: &AutomationRule) -> String {
+    match rule.name.trim() {
+        "" => format!("automations[{i}]"),
+        name => name.to_string(),
+    }
+}
+
+pub fn compile_strict(rules: &[AutomationRule]) -> Result<Vec<Automation>, String> {
+    let mut seen = HashSet::new();
+    rules
+        .iter()
+        .enumerate()
+        .map(|(i, rule)| {
+            let label = label(i, rule);
+            let a = validate(rule).map_err(|why| format!("automation `{label}` {why}"))?;
+            if !seen.insert(a.name.clone()) {
+                return Err(format!("duplicate automation name `{label}`"));
+            }
+            Ok(a)
+        })
+        .collect()
+}
+
+/// DISCLAIMER: a parse error keeps only its message, never the offending line,
+/// which may hold a `when` command.
+pub fn parse_strict(text: &str) -> Result<Vec<Automation>, String> {
+    let cfg: crate::config::Config =
+        toml::from_str(text).map_err(|e| format!("the config does not parse: {}", e.message()))?;
+    compile_strict(&cfg.automations)
 }
 
 fn validate(rule: &AutomationRule) -> Result<Automation, String> {
