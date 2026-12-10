@@ -148,7 +148,7 @@ Colors are configurable — see [Configuration](#-configuration).
 
 Every new worktree opens terminal session 1. With the default `claude` agent,
 karazhan types the setup command and then claude on the prompt into it
-(`sh -c '<setup>' && claude --session-id <id> --settings <hooks> "<prompt>"`),
+(`sh -c '<setup>' && claude --mcp-config <mcp> --session-id <id> --settings <hooks> "<prompt>"`),
 so the agent is interactive from the start. Claude Code hooks report each turn
 back to the daemon, so the row still goes **running** → **needs review**.
 While that claude is open, `c`, `p`, `i`, `R` and auto-continue paste their
@@ -161,6 +161,13 @@ named `<Ddd HH:MM> <automation>`, e.g. `Wed 09:00 brick-scout`: the scheduled
 time or the start of a manual run, first so it survives truncation). Older worktrees keep their bare `<uuid>/` folders. Within each project the
 list shows the main checkout first, then worktrees made by hand, then
 automation worktrees.
+
+Every `claude` karazhan starts (interactive, headless and resumed runs) also
+gets the `karazhan` MCP server through `--mcp-config`, on top of your own MCP
+servers, with `KARAZHAN_WORKTREE` set to that worktree so its tools default to
+it. The config files live in the daemon's socket dir under `mcp/` and are
+deleted with their worktree. A running daemon picks this up after a restart
+(quit with `Q` and start karazhan again; that ends open terminal sessions).
 
 Claude asks to trust each new folder (default: *No, exit*). Trust is inherited
 from parent directories, so run `claude` once in your worktrees base dir and
