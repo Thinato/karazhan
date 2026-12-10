@@ -563,6 +563,31 @@ in auto-captured errors are ignored, so the same failure from two worktrees is
 one row with a count. `mark` records the key in `feedback-triaged.json` next
 to the inbox; a report with that key after the mark shows it as "seen again".
 
+#### Weekly triage into issues
+
+`.karazhan/prompts/feedback-triage.md` in this repo turns the inbox into
+GitHub issues labelled `feedback`. It groups related reports, comments
+"+N more reports" on an open issue that already covers one instead of filing a
+duplicate, writes each issue in karazhan terms only (no paths outside
+karazhan's own, hostnames, project or worktree names, code from other repos,
+company, customer or person names, or anything like a credential), keeps a
+report local when it can't be made generic, marks every key it handled, and
+ends with a short report. It never adds `ready`: the maintainers plan each
+issue. To run it, register this repo as a project and add to the global config:
+
+```toml
+[[automations]]
+name    = "feedback-triage"
+project = "karazhan"                     # the name you registered this repo under
+prompt  = "feedback-triage"
+days    = ["mon"]
+at      = ["10:00"]
+when    = "karazhan feedback --json | grep -q '\"key\"'"  # only when there is something to triage
+```
+
+The `when` runs in the daemon's environment, so `karazhan` must be on the
+daemon's `PATH`; the agent also needs an authenticated `gh`.
+
 ### State & logs
 
 Karazhan persists per-worktree metadata (PR number, status, auto-continue flag)

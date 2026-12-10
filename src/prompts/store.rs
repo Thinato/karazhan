@@ -212,6 +212,18 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn the_repos_own_prompts_load() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(".karazhan/prompts");
+        let prompts = PromptStore::new(&dir).load_all().unwrap();
+        let triage = prompts
+            .iter()
+            .find(|p| p.slug == "feedback-triage")
+            .expect("feedback-triage.md parses");
+        assert!(triage.body.contains("Never add the `ready` label"));
+        assert!(triage.body.contains("karazhan feedback mark"));
+    }
+
+    #[test]
     fn round_trip_serialize_parse() {
         let original = sample_prompt();
         let serialized = PromptStore::serialize(&original);
