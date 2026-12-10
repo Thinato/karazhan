@@ -520,6 +520,8 @@ sessions. Its log is `mcp.log` next to the daemon socket.
 | `add_automation` | adds an `[[automations]]` entry to the global config (`name`, `project`, `prompt`, `at`, optional `days`, `when`, `when_timeout_seconds`, `catch_up_minutes`, `keep_days`, `enabled`). Checks the project and prompt exist when the daemon is up |
 | `update_automation` | `name` plus the fields to change; `null` drops an optional field back to its default |
 | `remove_automation` | `name`; removes its table and any comment right above it. Worktrees it started stay |
+| `send_feedback` | `kind` (`bug`, `feature`, `friction`, `unexpected`), `title`, `details`, optional `tool`; reports a problem with karazhan itself to the local feedback inbox and returns its key and how many times it was reported |
+| `list_feedback` | the feedback inbox, one row per distinct report; optional `include_triaged` |
 
 The automation edits change only the entry they name, so comments, formatting
 and every other setting in the file stay as they were. The edited file is
@@ -537,6 +539,29 @@ started in (Claude starts it in the session's directory), so a user-scope
 `karazhan` server knows its worktree too. `get_worktree` and `rename_worktree`
 default to it. A name or id that
 matches several worktrees is an error that lists them.
+
+### Feedback inbox
+
+Agents report problems with karazhan through `send_feedback`, and every MCP
+tool call that fails inside karazhan (daemon unreachable or not answering, an
+unexpected reply, a file it could not read or write) is recorded too, as
+`unexpected`. A refusal (bad arguments, a guard such as "its agent is
+running", the daemon declining) is not recorded. Nothing leaves your machine:
+entries are appended to `$XDG_STATE_HOME/karazhan/feedback.jsonl` (default
+`~/.local/state/karazhan/`) with the karazhan version and the calling project
+and worktree. A `when` command and its output are never stored.
+
+```bash
+karazhan feedback               # untriaged reports, and triaged ones seen again
+karazhan feedback --all --json  # everything, as JSON
+karazhan feedback mark <key> https://github.com/Thinato/karazhan/issues/N
+karazhan feedback mark <key> local   # keep it local, no issue
+```
+
+Reports with the same kind, tool and title share a key; paths, ids and numbers
+in auto-captured errors are ignored, so the same failure from two worktrees is
+one row with a count. `mark` records the key in `feedback-triaged.json` next
+to the inbox; a report with that key after the mark shows it as "seen again".
 
 ### State & logs
 

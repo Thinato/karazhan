@@ -3,7 +3,9 @@ use serde_json::json;
 
 use super::edit::{apply, write_atomic, Op};
 use super::resolve::resolve;
-use super::tools::{schema, state, str_arg, Args, Ctx, Tool, WORKTREE_ARG};
+use super::tools::{
+    daemon_error, schema, state, str_arg, Args, Ctx, Tool, ToolError, WORKTREE_ARG,
+};
 use crate::ipc::{AutomationOutcome, AutomationView};
 use crate::prompts::store::PromptStore;
 use crate::scheduler::config::Automation;
@@ -129,7 +131,7 @@ fn edit_config(
     ctx: &mut Ctx,
     op: Op,
     project_check: Option<(&str, &str)>,
-) -> Result<String, String> {
+) -> Result<String, ToolError> {
     let path = ctx
         .config_path
         .clone()
@@ -137,7 +139,12 @@ fn edit_config(
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        Err(e) => {
+            return Err(ToolError::Internal(format!(
+                "cannot read {}: {e}",
+                path.display()
+            )))
+        }
     };
     let (new_text, edited) = apply(&text, op)?;
     let mut note = String::new();
@@ -146,20 +153,19 @@ fn edit_config(
             Err(_) => note = "\n(project and prompt not checked: the daemon is unreachable)".into(),
             Ok((projects, _)) => {
                 let Some(p) = projects.iter().find(|p| p.name == project) else {
-                    return Err(format!("not saved: unknown project `{project}`"));
+                    return Err(format!("not saved: unknown project `{project}`").into());
                 };
                 let file =
                     PromptStore::new(p.path.join(".karazhan").join("prompts")).path_for(prompt);
                 if !file.exists() {
-                    return Err(format!(
-                        "not saved: no prompt `{prompt}` in {}",
-                        file.display()
-                    ));
+                    return Err(
+                        format!("not saved: no prompt `{prompt}` in {}", file.display()).into(),
+                    );
                 }
             }
         }
     }
-    write_atomic(&path, &new_text)?;
+    write_atomic(&path, &new_text).map_err(ToolError::Internal)?;
     let what = match edited {
         Some(a) => format!(
             "{} [{}] {}{}",
@@ -183,14 +189,14 @@ fn name_arg(args: &Args) -> Result<&str, String> {
         .ok_or_else(|| "`name` is required".to_string())
 }
 
-fn add_automation(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
+fn add_automation(ctx: &mut Ctx, args: &Args) -> Result<String, ToolError> {
     name_arg(args)?;
     let project = str_arg(args, "project")?.unwrap_or_default().to_string();
     let prompt = str_arg(args, "prompt")?.unwrap_or_default().to_string();
     edit_config(ctx, Op::Add(args), Some((&project, &prompt)))
 }
 
-fn update_automation(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
+fn update_automation(ctx: &mut Ctx, args: &Args) -> Result<String, ToolError> {
     let name = name_arg(args)?.to_string();
     let rules = config_rules(ctx);
     let current = rule(&rules, &name);
@@ -206,12 +212,12 @@ fn update_automation(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
     edit_config(ctx, Op::Update(&name, args), check)
 }
 
-fn remove_automation(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
+fn remove_automation(ctx: &mut Ctx, args: &Args) -> Result<String, ToolError> {
     let name = name_arg(args)?.to_string();
     edit_config(ctx, Op::Remove(&name), None)
 }
 
-fn list_prompts(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
+fn list_prompts(ctx: &mut Ctx, args: &Args) -> Result<String, ToolError> {
     let project = str_arg(args, "project")?;
     let (projects, _) = state(ctx)?;
     let mut out = Vec::new();
@@ -227,14 +233,14 @@ fn list_prompts(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
     }
     if out.is_empty() {
         return Err(match project {
-            Some(name) => format!("unknown project `{name}`"),
+            Some(name) => format!("unknown project `{name}`").into(),
             None => "no projects".into(),
         });
     }
     Ok(out.join("\n"))
 }
 
-fn send_prompt(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
+fn send_prompt(ctx: &mut Ctx, args: &Args) -> Result<String, ToolError> {
     let query = str_arg(args, "worktree")?.ok_or("`worktree` is required")?;
     let prompt = str_arg(args, "prompt")?
         .filter(|p| !p.trim().is_empty())
@@ -250,21 +256,20 @@ fn send_prompt(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
             return Err(format!(
                 "the agent in {} is running a turn; send again once it finishes",
                 v.path.display()
-            ))
+            )
+            .into())
         }
         WorktreeStatus::Deleting => return Err("that worktree is being deleted".into()),
         _ => {}
     }
     let path = v.path.clone();
-    ctx.daemon
-        .send_prompt(&path, prompt)
-        .map_err(|e| e.to_string())
+    ctx.daemon.send_prompt(&path, prompt).map_err(daemon_error)
 }
 
 /// DISCLAIMER: a failed `when` is reported as "`when` exited with status N:
 /// <stderr tail>", and stderr can name the hosts or tokens in the command, so
 /// everything after the status is dropped, as is any copy of the command.
-fn scrub(text: &str, when: Option<&str>) -> String {
+pub(super) fn scrub(text: &str, when: Option<&str>) -> String {
     let mut text = match when.map(str::trim).filter(|w| !w.is_empty()) {
         Some(cmd) => text.replace(cmd, "<when command>"),
         None => text.to_string(),
@@ -325,8 +330,8 @@ fn automations_text(views: &[AutomationView], rules: &[Automation]) -> String {
         .join("\n")
 }
 
-fn list_automations(ctx: &mut Ctx, _: &Args) -> Result<String, String> {
-    let views = ctx.daemon.automations().map_err(|e| e.to_string())?;
+fn list_automations(ctx: &mut Ctx, _: &Args) -> Result<String, ToolError> {
+    let views = ctx.daemon.automations().map_err(daemon_error)?;
     Ok(automations_text(&views, &config_rules(ctx)))
 }
 
@@ -347,14 +352,14 @@ fn outcome_text(
     }
 }
 
-fn run_automation(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
+fn run_automation(ctx: &mut Ctx, args: &Args) -> Result<String, ToolError> {
     let name = str_arg(args, "name")?
         .filter(|n| !n.trim().is_empty())
         .ok_or("`name` is required")?;
-    let outcome = ctx.daemon.run_automation(name).map_err(|e| e.to_string())?;
+    let outcome = ctx.daemon.run_automation(name).map_err(daemon_error)?;
     let rules = config_rules(ctx);
     let when = rule(&rules, name).and_then(|r| r.when.as_deref());
-    outcome_text(name, &outcome, when)
+    Ok(outcome_text(name, &outcome, when)?)
 }
 
 #[cfg(test)]

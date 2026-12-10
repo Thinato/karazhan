@@ -1,5 +1,6 @@
 mod automations;
 mod edit;
+mod feedback;
 mod resolve;
 mod socket;
 mod tools;
@@ -10,7 +11,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use serde_json::{json, Value};
 
-use tools::Ctx;
+pub(crate) use edit::write_atomic;
+use tools::{Ctx, ToolError};
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -27,6 +29,7 @@ pub fn run() -> Result<()> {
         self_path,
         cwd,
         config_path: crate::config::Config::config_path(),
+        feedback: crate::feedback::Store::default_location(),
     };
     serve(std::io::stdin().lock(), std::io::stdout().lock(), &mut ctx)
 }
@@ -122,9 +125,12 @@ fn call_tool(ctx: &mut Ctx, params: &Value) -> Result<Value, (i64, String)> {
         .ok_or((-32602, format!("unknown tool: {name}")))?;
     let (text, is_error) = match (tool.call)(ctx, &args) {
         Ok(text) => (text, false),
-        Err(text) => {
-            tracing::info!(tool = name, "mcp: tool error: {text}");
-            (text, true)
+        Err(e) => {
+            tracing::info!(tool = name, "mcp: tool error: {}", e.text());
+            if let ToolError::Internal(text) = &e {
+                feedback::capture(ctx, name, &args, text);
+            }
+            (e.text().to_string(), true)
         }
     };
     Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
@@ -145,10 +151,14 @@ mod tests {
         worktrees: Vec<WorktreeView>,
         sessions: std::collections::HashMap<PathBuf, Vec<u8>>,
         sent: Arc<Mutex<Vec<String>>>,
+        down: Option<&'static str>,
     }
 
     impl Daemon for Fake {
         fn state(&mut self) -> Result<(Vec<ProjectInfo>, Vec<WorktreeView>)> {
+            if let Some(sock) = self.down {
+                anyhow::bail!("the karazhan daemon is not running (nothing listens on {sock})");
+            }
             Ok((self.projects.clone(), self.worktrees.clone()))
         }
         fn rename(&mut self, path: &Path, name: &str) -> Result<()> {
@@ -181,6 +191,9 @@ mod tests {
             Ok(self.sessions.clone())
         }
         fn send_prompt(&mut self, path: &Path, prompt: &str) -> Result<String> {
+            if prompt == "refuse" {
+                return Err(socket::DaemonRefused("claude is waiting for you".into()).into());
+            }
             self.sent
                 .lock()
                 .unwrap()
@@ -223,6 +236,7 @@ mod tests {
             self_path: self_path.map(PathBuf::from),
             cwd: None,
             config_path: None,
+            feedback: None,
         };
         (ctx, sent)
     }
@@ -369,6 +383,7 @@ mod tests {
             self_path: None,
             cwd: None,
             config_path: None,
+            feedback: None,
         };
         let (err, text) = tool(
             &mut c2,
@@ -401,6 +416,7 @@ mod tests {
             self_path: None,
             cwd: Some("/repo/core/.wt/nested/src".into()),
             config_path: None,
+            feedback: None,
         };
         let (_, text) = tool(&mut c, "whoami", json!({}));
         assert!(text.contains("Nested"), "{text}");
@@ -457,6 +473,7 @@ mod tests {
             self_path: None,
             cwd: None,
             config_path: None,
+            feedback: None,
         };
         let (_, list) = tool(&mut c, "list_worktrees", json!({}));
         let lines: Vec<&str> = list.lines().collect();
@@ -498,6 +515,7 @@ mod tests {
             self_path: None,
             cwd: None,
             config_path: Some(config.clone()),
+            feedback: None,
         };
         let secret = "curl -sf https://ci.internal.example/health";
         let (err, text) = tool(
@@ -584,6 +602,7 @@ mod tests {
             self_path: None,
             cwd: None,
             config_path: None,
+            feedback: None,
         };
         let (err, text) = tool(&mut c, "list_prompts", json!({}));
         assert!(!err);
@@ -594,6 +613,118 @@ mod tests {
         assert!(err && text.contains("must be a string"), "{text}");
         let (err, text) = tool(&mut c, "run_automation", json!({"name": "scout"}));
         assert!(!err && text.contains("scout: started"), "{text}");
+    }
+
+    #[test]
+    fn internal_failures_are_captured_and_refusals_are_not() {
+        let me = "/wt/core/kara-1a2b3c4d-0000-4000-8000-000000000000";
+        let dir = tempfile::tempdir().unwrap();
+        let (mut c, _) = ctx(Some(me));
+        c.feedback = Some(crate::feedback::Store::in_dir(dir.path()));
+        let inbox = crate::feedback::Store::in_dir(dir.path());
+
+        let (err, _) = tool(&mut c, "remove_worktree", json!({"worktree": "core"}));
+        assert!(err);
+        let (err, text) = tool(
+            &mut c,
+            "send_prompt",
+            json!({"worktree": "core", "prompt": "refuse"}),
+        );
+        assert!(
+            err && text == "the daemon reported: claude is waiting for you",
+            "{text}"
+        );
+        let (err, _) = tool(&mut c, "get_worktree", json!({"worktree": "nope"}));
+        assert!(err);
+        assert!(
+            inbox.entries().unwrap().is_empty(),
+            "refusals are the agent's business"
+        );
+
+        for sock in ["/run/a/k.sock", "/run/b/k.sock"] {
+            let fake = Fake {
+                down: Some(sock),
+                ..Fake::default()
+            };
+            c.daemon = Box::new(fake);
+            let (err, _) = tool(&mut c, "list_worktrees", json!({}));
+            assert!(err);
+        }
+        let entries = inbox.entries().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].source, crate::feedback::Source::Auto);
+        assert_eq!(entries[0].tool.as_deref(), Some("list_worktrees"));
+        assert_eq!(entries[0].worktree.as_deref(), Some(me));
+        assert_eq!(
+            entries[0].key(),
+            entries[1].key(),
+            "paths do not split the key"
+        );
+        assert!(entries[1].details.contains("/run/b/"));
+
+        let when = "curl -sf https://ci.internal.example/health";
+        let args = json!({"when": when}).as_object().unwrap().clone();
+        feedback::capture(
+            &c,
+            "add_automation",
+            &args,
+            &format!("cannot run {when}: `when` exited with status 6: curl: ci.internal.example"),
+        );
+        let saved = std::fs::read_to_string(dir.path().join("feedback.jsonl")).unwrap();
+        assert!(!saved.contains("ci.internal.example"), "{saved}");
+    }
+
+    #[test]
+    fn send_feedback_records_context_and_list_feedback_dedupes() {
+        let me = "/wt/core/kara-1a2b3c4d-0000-4000-8000-000000000000";
+        let dir = tempfile::tempdir().unwrap();
+        let (mut c, _) = ctx(Some(me));
+        let (err, text) = tool(&mut c, "list_feedback", json!({}));
+        assert!(err && text.contains("XDG_STATE_HOME"), "{text}");
+        c.feedback = Some(crate::feedback::Store::in_dir(dir.path()));
+
+        let report = json!({"kind": "friction", "title": "get_worktree hides CI", "details": "had to run gh", "tool": "get_worktree"});
+        let (err, text) = tool(
+            &mut c,
+            "send_feedback",
+            json!({"kind": "rant", "title": "t", "details": "d"}),
+        );
+        assert!(err && text.contains("unknown kind `rant`"), "{text}");
+        let (err, text) = tool(
+            &mut c,
+            "send_feedback",
+            json!({"kind": "bug", "title": " ", "details": "d"}),
+        );
+        assert!(err && text.contains("`title` is required"), "{text}");
+        let (err, text) = tool(&mut c, "send_feedback", report.clone());
+        assert!(!err && text.contains("reported 1 time(s)"), "{text}");
+        c.daemon = Box::new(Fake {
+            down: Some("/s"),
+            ..Fake::default()
+        });
+        let (err, text) = tool(&mut c, "send_feedback", report);
+        assert!(!err && text.contains("reported 2 time(s)"), "{text}");
+
+        let entries = crate::feedback::Store::in_dir(dir.path())
+            .entries()
+            .unwrap();
+        assert_eq!(entries[0].project.as_deref(), Some("core"));
+        assert_eq!(entries[0].worktree.as_deref(), Some(me));
+        assert_eq!(
+            entries[1].project, None,
+            "daemon down: worktree from the env only"
+        );
+        assert_eq!(entries[1].worktree.as_deref(), Some(me));
+        assert_eq!(entries[0].karazhan_version, env!("CARGO_PKG_VERSION"));
+
+        let (err, text) = tool(&mut c, "list_feedback", json!({"include_triaged": "yes"}));
+        assert!(err && text.contains("boolean"), "{text}");
+        let (err, text) = tool(&mut c, "list_feedback", json!({}));
+        assert!(!err, "{text}");
+        assert!(
+            text.contains("friction 2x [get_worktree] \"get_worktree hides CI\""),
+            "{text}"
+        );
     }
 
     #[test]
@@ -633,7 +764,7 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 16);
         assert!(
             text(2).contains("Fix login") && text(2).contains("kara-1a2b3c4d"),
             "{}",
