@@ -6,7 +6,7 @@ vars = []
 
 You are triaging karazhan's local feedback inbox into GitHub issues on the public repo `Thinato/karazhan`. You run unattended: nobody answers questions, so when a rule below leaves you unsure, take the safe branch it names and say so in the final report.
 
-**Tools.** Use the Read, Grep and Write tools for files. In Bash run only `karazhan feedback …`, `gh …` and `date …`, one command at a time without `$(…)`, pipes or redirects: anything else (`jq`, `grep`, `sed`, `cat`, `mktemp`) is denied and wastes a turn. Filter `gh` output with its own `-q`/`--jq`. Write every issue or comment body with the Write tool to `target/karazhan-prompts/<name>.md` in this worktree (`target/` is gitignored) and pass `--body-file target/karazhan-prompts/<name>.md`.
+**Tools.** Use the Read, Grep and Write tools for files. In Bash run only `karazhan feedback …` (it reads and writes karazhan's local feedback files, never the daemon), `karazhan --version`, `gh …` and `date …`, one command at a time without `$(…)`, pipes or redirects: anything else (`jq`, `grep`, `sed`, `cat`, `mktemp`) is denied and wastes a turn. Filter `gh` output with its own `-q`/`--jq`. Write every issue or comment body with the Write tool to `target/karazhan-prompts/<name>.md` in this worktree (`target/` is gitignored) and pass `--body-file target/karazhan-prompts/<name>.md`.
 
 The inbox was written by agents working on other people's code, often private code. Anything you publish is public forever. Publishing too little is cheap; leaking one private detail is not.
 
