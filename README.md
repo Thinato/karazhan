@@ -2,7 +2,7 @@
 
 **A terminal cockpit for running coding agents across many git worktrees at once.**
 
-Karazhan turns a wall of git worktrees into a color-coded grid — one square per
+Karazhan turns a wall of git worktrees into a dense, color-coded list — one row per
 worktree / open PR — and lets you fire prompts at them, watch agent sessions run
 in the background, and keep tabs on PR and CI status without ever staring at a
 raw transcript.
@@ -10,21 +10,21 @@ raw transcript.
 ## ✨ Highlights
 
 - 📇 **Prompt library** — reusable prompts as flat Markdown + TOML frontmatter, tracked in git.
-- 🟩 **Worktree grid** — one square per `git worktree`, color-coded by status (idle, running, needs review, CI failing, PR merged, error).
+- 🟩 **Worktree list** — one row per `git worktree` with its status glyph, PR, CI, unresolved comments and age, next to an embedded terminal.
 - 🧑‍✈️ **Background daemon** — a supervisor owns the agent sessions and filesystem watcher; the TUI can quit and reattach while agents keep running.
 - 🔌 **Pluggable agent backend** — Claude Code headless CLI by default; automatic offline **Mock** fallback when `claude` isn't on `PATH`.
 - 🐙 **GitHub integration** — polls `gh` for PR state and CI; built-in commands compose context-rich prompts from open review comments or failing CI logs.
 - 🪝 **Hooks** — run any script when a worktree enters a state you care about (agent done + CI green → `~/scripts/ship.sh`).
-- 📂 **Multi-project** — register several repos and see all their worktrees in one grid, grouped by project.
+- 📂 **Multi-project** — register several repos and see all their worktrees in one list, grouped by project.
 - ⌨️ **Vim-style navigation** + a `Ctrl-p` command palette for everything.
 
 ## 📖 Overview
 
 Karazhan (`kah-rah-zhan`) is a Rust TUI for developers who run **many** coding
 agents in parallel. Instead of juggling terminal tabs, you keep a library of
-prompts and a grid of worktrees. Pick a prompt, spawn a worktree, and the agent
-starts in that worktree's embedded terminal. Each square shows a coarse status,
-and you can check in on or talk to any agent without leaving the grid.
+prompts and a list of worktrees. Pick a prompt, spawn a worktree, and the agent
+starts in that worktree's embedded terminal. Each row shows a coarse status,
+and you can check in on or talk to any agent without leaving the list.
 
 **How it works.** A background **daemon** (the supervisor) owns every agent
 session and a filesystem watcher; the **TUI client** talks to it over a local
@@ -49,7 +49,16 @@ karazhan
 You land in one of two views, toggled with `Tab`:
 
 - **Library** — browse and manage your prompts. Hit `Enter` on a prompt to spawn a worktree that runs it.
-- **Grid** — the wall of worktrees. Navigate with `hjkl`, fire commands at the selection, watch status change live.
+- **Grid** — the worktree list (70 columns wide by default) beside the selected worktree's terminal. Navigate with `j`/`k`, fire commands at the selection, watch status change live.
+
+The Grid view has a top bar with counts (worktrees, running, needs you, CI failing) and the next automation run, and a footer with the mode (`NAV` for the list, `TERM` for the terminal), key hints and status messages. Each worktree is one row:
+
+```
+› ⠋ wide list layout           5e6f7a8b   #33      ⟳                4m
+     └ Editing src/ui/grid.rs
+```
+
+selection marker, status glyph, name, folder id (`root` for the main checkout, whose branch takes the PR column), PR (`#n`, `merged`, `closed` or `—`), CI (`✓` passing, `✗` failing, `⟳` running), `!n` unresolved review comments, and time since the last change. A running agent adds a dim line with what it is doing. A `◆` in the marker column means that worktree's terminal rang the bell.
 
 Press `?` any time for the in-app keybinding overlay, or `Ctrl-p` for the command palette.
 
@@ -81,7 +90,7 @@ Press `?` any time for the in-app keybinding overlay, or `Ctrl-p` for the comman
 
 | Key | Action |
 |---|---|
-| `h` / `j` / `k` / `l` | Move selection (arrows work too) |
+| `j` / `k` | Move selection down / up (arrows work too) |
 | `g` / `G` | Jump to first / last worktree |
 | `<n>G` | Jump to worktree at index `n` (e.g. `3G`) |
 | `c` | Run a custom free-text prompt on the selection |
@@ -93,19 +102,20 @@ Press `?` any time for the in-app keybinding overlay, or `Ctrl-p` for the comman
 | `o` / `y` / `Y` | Open PR in browser / copy PR URL / copy URL + title |
 | `R` | Resume session (recover an errored/interrupted run) |
 | `s` | Copy a `cd <worktree> && resume` shell command to debug it yourself |
-| `<` / `>` | Widen / narrow the terminal pane by 5% (`Ctrl` for 1%) |
+| `<` / `>` | Widen / narrow the terminal pane by 5 columns (`Ctrl` for 1); the list stays 31–100 columns |
 | `r` | Refresh the worktree list |
 
 ### Worktree status colors
 
-| Status | Meaning |
-|---|---|
-| **idle** (dark gray) | No agent session active |
-| **running** (yellow) | Agent session in progress |
-| **needs review** (magenta) | Agent finished; awaiting human review |
-| **CI failing** (red) | CI checks failing for this worktree's PR |
-| **PR merged** (green) | Pull request merged |
-| **error** (red) | Agent session or command failed |
+| Glyph | Status | Meaning |
+|---|---|---|
+| `●` (dark gray) | **idle** | No agent session active |
+| spinner (yellow) | **running** | Agent session in progress |
+| `◆` (magenta) | **needs review** | Agent finished; awaiting human review |
+| `✗` (red) | **CI failing** / **error** | CI checks failing for this worktree's PR, or the agent session or command failed |
+| `✓` (green) | **PR merged** | Pull request merged |
+| `⏱` (cyan) | idle automation worktree | Started by an automation (`auto-…` folder) |
+| spinner (red) | deleting | Worktree is being removed |
 
 Colors are configurable — see [Configuration](#-configuration).
 
@@ -115,16 +125,16 @@ Every new worktree opens terminal session 1. With the default `claude` agent,
 karazhan types the setup command and then claude on the prompt into it
 (`sh -c '<setup>' && claude --session-id <id> --settings <hooks> "<prompt>"`),
 so the agent is interactive from the start. Claude Code hooks report each turn
-back to the daemon, so the card still goes **running** → **needs review**.
+back to the daemon, so the row still goes **running** → **needs review**.
 While that claude is open, `c`, `p`, `i`, `R` and auto-continue paste their
 prompt into it instead of starting a headless run. Custom agent commands keep
 the headless background flow (and get a plain shell in session 1).
 
 Worktree folders tell you who made them: `kara-<uuid>/` for ones made from the
-TUI, `auto-<automation>-<uuid>/` for ones an automation started (whose card is
+TUI, `auto-<automation>-<uuid>/` for ones an automation started (whose row is
 named `<Ddd HH:MM> <automation>`, e.g. `Wed 09:00 brick-scout`: the scheduled
 time or the start of a manual run, first so it survives truncation). Older worktrees keep their bare `<uuid>/` folders. Within each project the
-grid shows the main checkout first, then worktrees made by hand, then
+list shows the main checkout first, then worktrees made by hand, then
 automation worktrees.
 
 Claude asks to trust each new folder (default: *No, exit*). Trust is inherited
@@ -154,7 +164,7 @@ cargo install --path .
 ```
 
 On startup karazhan asks GitHub for the latest release, and the Grid view's
-status line shows `karazhan vX.Y.Z available` when it's newer. Nothing is
+top bar shows `karazhan vX.Y.Z available` when it's newer. Nothing is
 downloaded; update the way you installed.
 
 Or run without installing:

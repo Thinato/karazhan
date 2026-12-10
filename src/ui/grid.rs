@@ -1,39 +1,43 @@
+use chrono::{DateTime, Utc};
 use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph},
+    widgets::Paragraph,
     Frame,
 };
 
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
-use crate::ipc::WorktreeView;
+use crate::ipc::{AutomationView, ProjectInfo, WorktreeView};
 use crate::ui::spinner_glyph;
 use crate::worktree::{PrStatus, WorktreeStatus};
 
 use super::keymap::Motion;
 
-// ---------------------------------------------------------------------------
-// Cell geometry
-// ---------------------------------------------------------------------------
+pub const DEFAULT_LIST_WIDTH: u16 = 70;
+pub const MIN_LIST_WIDTH: u16 = 31;
+pub const MAX_LIST_WIDTH: u16 = 100;
 
-/// Fixed cell width (columns) for each worktree square, including borders.
-pub const CELL_W: u16 = 22;
-/// Fixed cell height (rows) for each worktree square, including borders.
-pub const CELL_H: u16 = 5;
+const NAME_W: usize = 26;
+const FOLDER_W: usize = 10;
+const PR_W: usize = 8;
+const BADGE_W: usize = 4;
+const AGE_W: usize = 4;
 
-// ---------------------------------------------------------------------------
-// GridView state
-// ---------------------------------------------------------------------------
+pub struct ListData<'a> {
+    pub projects: &'a [ProjectInfo],
+    pub worktrees: &'a [WorktreeView],
+    pub repos: &'a HashMap<PathBuf, Option<String>>,
+    pub attention: &'a HashSet<PathBuf>,
+    pub spinner_frame: usize,
+    pub now: DateTime<Utc>,
+}
 
-/// Holds selection state for the worktree grid.
 pub struct GridView {
-    /// Zero-based index of the currently selected worktree.
     pub selected: usize,
     /// Digit prefix accumulated while the user types a count before `G`.
-    /// Reset after any non-digit key or after `G` consumes it.
     pub pending_count: Option<usize>,
 }
 
@@ -45,325 +49,36 @@ impl GridView {
         }
     }
 
-    /// Push a digit into the pending count.
     pub fn push_digit(&mut self, d: u8) {
         let v = self.pending_count.unwrap_or(0);
         self.pending_count = Some(v * 10 + d as usize);
     }
 
-    /// Clear any accumulated digit prefix.
     pub fn clear_pending_count(&mut self) {
         self.pending_count = None;
     }
 
-    /// Apply a motion, updating `selected`.
-    ///
-    /// Uses the SAME per-project visual layout that `render` draws (each project
-    /// group wraps independently at `cols`), so the selection always moves to the
-    /// visually correct cell regardless of group sizes or terminal width.
-    pub fn apply(
-        &mut self,
-        motion: Motion,
-        projects: &[String],
-        worktrees: &[WorktreeView],
-        cols: usize,
-    ) {
-        if worktrees.is_empty() {
-            self.selected = 0;
-            self.pending_count = None;
-            return;
-        }
-
-        let motion_with_count = match motion {
+    pub fn apply(&mut self, motion: Motion, total: usize) {
+        let motion = match motion {
             Motion::Last { .. } => Motion::Last {
                 count: self.pending_count,
             },
             other => other,
         };
-
-        let rows = visual_rows(projects, worktrees, cols);
-        self.selected = move_in_layout(&rows, self.selected, motion_with_count);
+        self.selected = move_in_list(self.selected, total, motion);
         self.pending_count = None;
     }
 
-    /// Compute the number of grid columns that fit within `area_width`.
-    pub fn cols_for_width(area_width: u16) -> usize {
-        // At least 1 column even on very narrow terminals.
-        (area_width / CELL_W).max(1) as usize
-    }
-
-    // -----------------------------------------------------------------------
-    // Rendering
-    // -----------------------------------------------------------------------
-
-    /// Render the worktree grid into `area`, GROUPED by the AUTHORITATIVE ordered
-    /// project list `projects` (so projects with ZERO worktrees still render a
-    /// header + divider).
-    ///
-    /// Each project group is a header line (project name + horizontal divider)
-    /// followed by that project's worktree squares wrapping at `cols`.  Groups
-    /// stack vertically in `projects` order.  Selection uses a FLAT index over
-    /// the worktrees concatenated IN `projects` ORDER, so the highlight lands on
-    /// the correct square within its group.  A zero-worktree project shows its
-    /// header plus a dim "(no worktrees)" line.  Worktrees in `attention`
-    /// (a bell in an unwatched terminal session) get a `◆` marker.
-    pub fn render(
-        &self,
-        frame: &mut Frame,
-        area: Rect,
-        projects: &[String],
-        worktrees: &[WorktreeView],
-        spinner_frame: usize,
-        attention: &HashSet<PathBuf>,
-    ) {
-        if projects.is_empty() {
+    pub fn render(&self, frame: &mut Frame, area: Rect, data: &ListData) {
+        if data.projects.is_empty() {
             let msg = Paragraph::new(" No worktrees found.  Add a project with `A`.")
                 .style(Style::default().fg(Color::DarkGray));
             frame.render_widget(msg, area);
             return;
         }
-
-        let cols = Self::cols_for_width(area.width) as u16;
-        let groups = group_by_project(projects, worktrees);
-
-        // `y` tracks the current vertical offset within `area`; `flat` tracks
-        // the running flat index across all groups (matches the project-ordered
-        // concatenation of `worktrees`).
-        let mut y = area.y;
-        let mut flat: usize = 0;
-
-        for group in &groups {
-            // Header + divider row (1 line).
-            if y >= area.y + area.height {
-                break;
-            }
-            let header_area = Rect::new(area.x, y, area.width, 1);
-            render_group_header(frame, header_area, &group.project);
-            y += 1;
-
-            if group.worktrees.is_empty() {
-                // Dim placeholder line for a project with no worktrees.
-                if y < area.y + area.height {
-                    let note = Paragraph::new("   (no worktrees)")
-                        .style(Style::default().fg(Color::DarkGray));
-                    frame.render_widget(note, Rect::new(area.x, y, area.width, 1));
-                }
-                y += 1;
-                continue;
-            }
-
-            // Worktree squares for this group, wrapping at `cols`.
-            let group_rows = group.len().div_ceil(cols.max(1) as usize) as u16;
-            for (local, wt) in group.worktrees.iter().enumerate() {
-                let col = (local as u16) % cols;
-                let row = (local as u16) / cols;
-                let x = area.x + col * CELL_W;
-                let cell_y = y + row * CELL_H;
-
-                // Stop this group's cells if they would overflow the area.
-                if x + CELL_W > area.x + area.width || cell_y + CELL_H > area.y + area.height {
-                    flat += 1;
-                    continue;
-                }
-
-                let cell_area = Rect::new(x, cell_y, CELL_W, CELL_H);
-                let is_selected = flat == self.selected;
-                self.render_cell(
-                    frame,
-                    cell_area,
-                    wt,
-                    is_selected,
-                    spinner_frame,
-                    attention.contains(&wt.path),
-                );
-                flat += 1;
-            }
-
-            // Advance past this group's cell rows.
-            y += group_rows.max(1) * CELL_H;
-        }
-    }
-
-    fn render_cell(
-        &self,
-        frame: &mut Frame,
-        area: Rect,
-        wt: &WorktreeView,
-        selected: bool,
-        spinner_frame: usize,
-        marked: bool,
-    ) {
-        let running = wt.status == WorktreeStatus::Running;
-        let deleting = wt.status == WorktreeStatus::Deleting;
-        // Both Running and Deleting are "active" states that animate a spinner.
-        let active = running || deleting;
-        // BORDER + name label colors come from the agent-activity status.
-        let (border_color, label_color) = status_colors(&wt.status);
-        // The colored STATUS TAG line is the PR status (separate axis).
-        let pr_color = pr_status_colors(&wt.pr_status);
-
-        let border_type = if selected {
-            BorderType::Double
-        } else {
-            BorderType::Rounded
-        };
-
-        let border_style = if selected {
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(border_color)
-        };
-
-        // Build inner label lines.
-        // Line 1: worktree name (preferred over branch) + short 8-char dir suffix.
-        let inner_w = (CELL_W.saturating_sub(4)) as usize;
-        let dir_suffix: String = wt
-            .path
-            .file_name()
-            .map(|n| short_id(&n.to_string_lossy()))
-            .unwrap_or_default();
-        let name_core = if dir_suffix.is_empty() {
-            wt.name.clone()
-        } else {
-            format!("{} {}", wt.name, dir_suffix)
-        };
-        // While active (Running/Deleting), prefix the name with an animated
-        // spinner (reserving 2 cols for the glyph + space) so the user sees work.
-        // The attention marker reserves 2 more.
-        let name_w = inner_w.saturating_sub(2 * marked as usize);
-        let name_label = if active {
-            format!(
-                "{} {}",
-                spinner_glyph(spinner_frame),
-                truncate(&name_core, name_w.saturating_sub(2))
-            )
-        } else {
-            truncate(&name_core, name_w)
-        };
-
-        // Line 2: prompt slug + PR number, with an optional unresolved-comment
-        // badge (` !{n}`) rendered in a distinct bright color.  The badge is shown
-        // only for open PRs with n > 0 (None / 0 → nothing).
-        let mut meta_parts: Vec<String> = Vec::new();
-        if let Some(slug) = &wt.prompt_slug {
-            meta_parts.push(format!("p:{slug}"));
-        }
-        if let Some(pr) = wt.pr_number {
-            meta_parts.push(format!("#{pr}"));
-        }
-        let unresolved_badge = match wt.unresolved_comments {
-            Some(n) if n > 0 => Some(format!(" !{n}")),
-            _ => None,
-        };
-        // Reserve room for the badge so it survives truncation, then render it as
-        // its own colored span.
-        let badge_w = unresolved_badge
-            .as_ref()
-            .map(|b| b.chars().count())
-            .unwrap_or(0);
-        let base_w = inner_w.saturating_sub(badge_w);
-        let meta_base = truncate(&meta_parts.join(" "), base_w);
-
-        // Status badge (short tag shown on line 3) — reflects the PR status.
-        let status_tag = pr_status_label(&wt.pr_status).to_string();
-
-        let label_style = if selected {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::White)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(label_color)
-        };
-
-        let status_style = if selected {
-            Style::default()
-                .fg(Color::Black)
-                .bg(pr_color)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(pr_color).add_modifier(Modifier::BOLD)
-        };
-
-        // Clear the cell first so overlapping cells from a previous frame don't
-        // bleed through.
-        frame.render_widget(Clear, area);
-
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(border_type)
-            .border_style(border_style);
-
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-
-        // Build the meta line: base text in the label color, plus the optional
-        // unresolved-comment badge in a bright attention color.
-        let badge_style = if selected {
-            Style::default()
-                .fg(Color::LightRed)
-                .bg(Color::White)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-                .fg(Color::LightRed)
-                .add_modifier(Modifier::BOLD)
-        };
-        let marker_style = if selected {
-            Style::default()
-                .fg(Color::LightMagenta)
-                .bg(Color::White)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-                .fg(Color::LightMagenta)
-                .add_modifier(Modifier::BOLD)
-        };
-        let mut name_spans: Vec<Span> = Vec::new();
-        if marked {
-            name_spans.push(Span::styled("◆ ", marker_style));
-        }
-        name_spans.push(Span::styled(name_label, label_style));
-        let mut meta_spans: Vec<Span> = vec![Span::styled(meta_base, label_style)];
-        if let Some(badge) = unresolved_badge {
-            meta_spans.push(Span::styled(badge, badge_style));
-        }
-
-        // Line 3: while Running, show the live agent activity (e.g. "Editing
-        // foo.rs"); while Deleting, show "Deleting…"; otherwise the PR status tag.
-        let line3 = if running || deleting {
-            let (text, fg) = if deleting {
-                (truncate("Deleting…", inner_w), Color::Red)
-            } else {
-                (
-                    truncate(wt.activity.as_deref().unwrap_or("working…"), inner_w),
-                    Color::Yellow,
-                )
-            };
-            let style = if selected {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(fg)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(fg)
-            };
-            Span::styled(text, style)
-        } else {
-            Span::styled(status_tag, status_style)
-        };
-
-        // Render the text lines inside the border.
-        let lines: Vec<Line> = vec![
-            Line::from(name_spans),
-            Line::from(meta_spans),
-            Line::from(line3),
-        ];
-
-        let para = Paragraph::new(lines);
-        frame.render_widget(para, inner);
+        let (lines, selected_end) = list_lines(data, self.selected, area.width as usize);
+        let scroll = (selected_end + 1).saturating_sub(area.height as usize);
+        frame.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), area);
     }
 }
 
@@ -373,249 +88,242 @@ impl Default for GridView {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Layout-aware motion
-// ---------------------------------------------------------------------------
-
-/// Build the visual row layout that exactly matches what `render` draws.
-///
-/// Returns a list of rows in top-to-bottom visual order.  Each row is a `Vec`
-/// of FLAT indices (flat = project-ordered concatenation, same ordering as
-/// `group_by_project` flattening): the indices of the cells that appear in
-/// that visual row, left-to-right.
-///
-/// Per-project wrapping: for each non-empty group (in `projects` order) its
-/// worktrees wrap at `cols`.  A group with `k` worktrees produces
-/// `ceil(k / cols)` rows; the last row may be partial.  Empty groups
-/// contribute NO rows (only a non-selectable header line in `render`).
-///
-/// `cols` is clamped to ≥ 1.  The flat index increments exactly as `render`
-/// does: only inside the per-group cell loop, so empty groups add 0 to `flat`.
-pub fn visual_rows(
-    projects: &[String],
-    worktrees: &[WorktreeView],
-    cols: usize,
-) -> Vec<Vec<usize>> {
-    let cols = cols.max(1);
-    let groups = group_by_project(projects, worktrees);
-    let mut rows: Vec<Vec<usize>> = Vec::new();
-    let mut flat: usize = 0;
-
-    for group in &groups {
-        if group.is_empty() {
-            // Empty groups: `render` increments `flat` 0 times. No selectable rows.
-            continue;
-        }
-        // Partition this group's worktrees into rows of `cols`.
-        let mut local = 0usize;
-        while local < group.len() {
-            let end = (local + cols).min(group.len());
-            let row: Vec<usize> = (local..end).map(|i| flat + i).collect();
-            rows.push(row);
-            local += cols;
-        }
-        flat += group.len();
-    }
-
-    rows
-}
-
-/// Compute the next selection index after applying `motion` to the given
-/// visual row layout produced by [`visual_rows`].
-///
-/// - Left  : c > 0 → same row, c-1; else r > 0 → last cell of rows[r-1]; else stay.
-/// - Right : c < row.len()-1 → same row, c+1; else r < last → rows[r+1][0]; else stay.
-/// - Up    : r > 0 → rows[r-1][min(c, rows[r-1].len()-1)]; else stay.
-/// - Down  : r < last → rows[r+1][min(c, rows[r+1].len()-1)]; else stay.
-/// - First : rows[0][0].
-/// - Last{None}    : last cell of last row.
-/// - Last{Some(n)} : 1-based flat index n, clamped to [1, total], mapped to actual flat index.
-///
-/// Returns the new flat `selected`, always in the valid range.
-pub fn move_in_layout(rows: &[Vec<usize>], selected: usize, motion: Motion) -> usize {
-    if rows.is_empty() {
+pub fn move_in_list(selected: usize, total: usize, motion: Motion) -> usize {
+    if total == 0 {
         return 0;
     }
-
-    // Total number of selectable items = sum of all row lengths.
-    let total: usize = rows.iter().map(|r| r.len()).sum();
-
-    // Locate the current selection.
-    let mut cur_row = 0usize;
-    let mut cur_col = 0usize;
-    let mut found = false;
-    'outer: for (r, row) in rows.iter().enumerate() {
-        for (c, &flat) in row.iter().enumerate() {
-            if flat == selected {
-                cur_row = r;
-                cur_col = c;
-                found = true;
-                break 'outer;
-            }
-        }
-    }
-    if !found {
-        // selected not in layout (e.g. stale index after resize) — snap to first.
-        return rows[0][0];
-    }
-
-    let last_row = rows.len() - 1;
-
+    let last = total - 1;
     match motion {
-        Motion::Left => {
-            if cur_col > 0 {
-                rows[cur_row][cur_col - 1]
-            } else if cur_row > 0 {
-                // Wrap to last cell of the previous row.
-                *rows[cur_row - 1].last().unwrap()
-            } else {
-                selected
-            }
-        }
-        Motion::Right => {
-            if cur_col + 1 < rows[cur_row].len() {
-                rows[cur_row][cur_col + 1]
-            } else if cur_row < last_row {
-                // Wrap to first cell of the next row.
-                rows[cur_row + 1][0]
-            } else {
-                selected
-            }
-        }
-        Motion::Up => {
-            if cur_row > 0 {
-                let c = cur_col.min(rows[cur_row - 1].len() - 1);
-                rows[cur_row - 1][c]
-            } else {
-                selected
-            }
-        }
-        Motion::Down => {
-            if cur_row < last_row {
-                let c = cur_col.min(rows[cur_row + 1].len() - 1);
-                rows[cur_row + 1][c]
-            } else {
-                selected
-            }
-        }
-        Motion::First => rows[0][0],
-        Motion::Last { count: None } => *rows[last_row].last().unwrap(),
-        Motion::Last { count: Some(n) } => {
-            // 1-based index n into the flat selectable sequence; clamp to [1, total].
-            let one_based = n.max(1).min(total);
-            // Walk the rows to find the (one_based - 1)th flat index.
-            let mut remaining = one_based - 1;
-            for row in rows {
-                if remaining < row.len() {
-                    return row[remaining];
-                }
-                remaining -= row.len();
-            }
-            // Fallback (should not reach here after clamping).
-            *rows[last_row].last().unwrap()
-        }
+        Motion::Up => selected.min(last).saturating_sub(1),
+        Motion::Down => (selected + 1).min(last),
+        Motion::First => 0,
+        Motion::Last { count: None } => last,
+        Motion::Last { count: Some(n) } => n.clamp(1, total) - 1,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Project grouping
-// ---------------------------------------------------------------------------
-
-/// A contiguous run of worktrees that share a project, in flat order.
 pub struct ProjectGroup<'a> {
-    pub project: String,
+    pub project: &'a ProjectInfo,
     pub worktrees: Vec<&'a WorktreeView>,
 }
 
-impl ProjectGroup<'_> {
-    pub fn len(&self) -> usize {
-        self.worktrees.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.worktrees.is_empty()
-    }
-}
-
-/// Group `worktrees` into one [`ProjectGroup`] per name in the AUTHORITATIVE
-/// ordered `projects` list (so a project with zero worktrees still gets an
-/// empty group, in order).  Within each group the worktrees keep their relative
-/// order in `worktrees`.  Concatenating the groups' worktrees in order yields
-/// the project-ordered flat list a flat selection index runs over, so an index
-/// maps to `(group, local index)` by walking the groups and summing lengths.
 pub fn group_by_project<'a>(
-    projects: &[String],
+    projects: &'a [ProjectInfo],
     worktrees: &'a [WorktreeView],
 ) -> Vec<ProjectGroup<'a>> {
     projects
         .iter()
-        .map(|name| ProjectGroup {
-            project: name.clone(),
-            worktrees: worktrees.iter().filter(|wt| &wt.project == name).collect(),
+        .map(|project| ProjectGroup {
+            project,
+            worktrees: worktrees
+                .iter()
+                .filter(|wt| wt.project == project.name)
+                .collect(),
         })
         .collect()
 }
 
-/// Map a flat selection index to `(project_name, local_index)` within its
-/// group, using the same grouping as [`group_by_project`].  Returns `None` if
-/// the index is out of range.
-#[allow(dead_code)] // pure helper exercised by unit tests; available for callers
-pub fn flat_to_group_local(
-    projects: &[String],
-    worktrees: &[WorktreeView],
-    flat: usize,
-) -> Option<(String, usize)> {
-    let groups = group_by_project(projects, worktrees);
-    let mut base = 0usize;
-    for g in &groups {
-        if !g.is_empty() && flat < base + g.len() {
-            return Some((g.project.clone(), flat - base));
+pub fn list_lines(data: &ListData, selected: usize, width: usize) -> (Vec<Line<'static>>, usize) {
+    let mut lines = Vec::new();
+    let mut selected_end = 0;
+    let mut flat = 0;
+    for group in group_by_project(data.projects, data.worktrees) {
+        let repo = data
+            .repos
+            .get(&group.project.path)
+            .and_then(|r| r.as_deref());
+        lines.push(header_line(
+            &group.project.name,
+            repo,
+            group.worktrees.len(),
+            width,
+        ));
+        if group.worktrees.is_empty() {
+            lines.push(Line::styled(
+                "   (no worktrees)",
+                Style::default().fg(Color::DarkGray),
+            ));
         }
-        base += g.len();
+        for wt in group.worktrees {
+            let is_selected = flat == selected;
+            let row = Row {
+                wt,
+                is_root: wt.path == group.project.path,
+                selected: is_selected,
+                attention: data.attention.contains(&wt.path),
+                spinner_frame: data.spinner_frame,
+                now: data.now,
+            };
+            lines.extend(row.lines(width));
+            if is_selected {
+                selected_end = lines.len() - 1;
+            }
+            flat += 1;
+        }
     }
-    None
+    (lines, selected_end)
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Render a project group header: the project name followed by a `─`-filled
-/// divider spanning the remaining width.
-fn render_group_header(frame: &mut Frame, area: Rect, project: &str) {
-    if area.width == 0 {
-        return;
-    }
-    let name = format!(" {project} ");
-    let name_len = name.chars().count() as u16;
-    let rule_len = area.width.saturating_sub(name_len);
-    let rule: String = "─".repeat(rule_len as usize);
-    let line = Line::from(vec![
+fn header_line(name: &str, repo: Option<&str>, count: usize, width: usize) -> Line<'static> {
+    let dim = Style::default().fg(Color::DarkGray);
+    let mut spans = vec![
+        Span::styled("▾ ", Style::default().fg(Color::Cyan)),
         Span::styled(
-            name,
+            name.to_string(),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(rule, Style::default().fg(Color::DarkGray)),
-    ]);
-    frame.render_widget(Paragraph::new(line), area);
+    ];
+    if let Some(repo) = repo {
+        spans.push(Span::styled(format!(" {repo}"), dim));
+    }
+    let count = format!(" {count}");
+    let used: usize = spans
+        .iter()
+        .map(|s| s.content.chars().count())
+        .sum::<usize>()
+        + 1
+        + count.chars().count();
+    spans.push(Span::styled(
+        format!(" {}", "─".repeat(width.saturating_sub(used).max(2))),
+        dim,
+    ));
+    spans.push(Span::styled(count, dim));
+    Line::from(cut_spans(spans, width))
 }
 
-/// Return (border_color, label_color) for a given status.
-fn status_colors(status: &WorktreeStatus) -> (Color, Color) {
-    match status {
-        WorktreeStatus::Idle => (Color::DarkGray, Color::Gray),
-        WorktreeStatus::Running => (Color::Blue, Color::Yellow),
-        WorktreeStatus::NeedsReview => (Color::Magenta, Color::Magenta),
-        WorktreeStatus::CIFailing => (Color::Red, Color::Red),
-        WorktreeStatus::PRMerged => (Color::Green, Color::Green),
-        WorktreeStatus::Error => (Color::Red, Color::Red),
-        WorktreeStatus::Deleting => (Color::Red, Color::Red),
+struct Row<'a> {
+    wt: &'a WorktreeView,
+    is_root: bool,
+    selected: bool,
+    attention: bool,
+    spinner_frame: usize,
+    now: DateTime<Utc>,
+}
+
+impl Row<'_> {
+    fn lines(&self, width: usize) -> Vec<Line<'static>> {
+        let wt = self.wt;
+        let base = if self.selected {
+            Style::default().bg(Color::DarkGray)
+        } else {
+            Style::default()
+        };
+        let dim = base.fg(if self.selected {
+            Color::Gray
+        } else {
+            Color::DarkGray
+        });
+
+        let marker = if self.attention {
+            Span::styled(
+                "◆",
+                base.fg(Color::LightMagenta).add_modifier(Modifier::BOLD),
+            )
+        } else if self.selected {
+            Span::styled("›", base.fg(Color::White).add_modifier(Modifier::BOLD))
+        } else {
+            Span::styled(" ", base)
+        };
+        let (glyph, glyph_color) = row_glyph(wt, self.spinner_frame);
+        let name_style = if self.selected {
+            base.fg(Color::White).add_modifier(Modifier::BOLD)
+        } else {
+            base
+        };
+        let (folder, pr, pr_style) = if self.is_root {
+            ("root".to_string(), wt.branch.clone(), base)
+        } else {
+            let folder = wt
+                .path
+                .file_name()
+                .map(|n| short_id(&n.to_string_lossy()))
+                .unwrap_or_default();
+            let (pr, pr_style) = pr_label(wt);
+            (folder, pr, pr_style.map_or(dim, |c| base.fg(c)))
+        };
+        let (ci, ci_color) = ci_glyph(&wt.pr_status);
+        let badge = match wt.unresolved_comments {
+            Some(n) if n > 0 => format!("!{n}"),
+            _ => String::new(),
+        };
+
+        let mut spans = vec![
+            marker,
+            Span::styled(" ", base),
+            Span::styled(format!("{glyph} "), base.fg(glyph_color)),
+            Span::styled(pad(&wt.name, NAME_W), name_style),
+            Span::styled(" ", base),
+            Span::styled(pad(&folder, FOLDER_W), dim),
+            Span::styled(" ", base),
+            Span::styled(pad(&pr, PR_W), pr_style),
+            Span::styled(" ", base),
+            Span::styled(format!("{ci} "), base.fg(ci_color)),
+            Span::styled(
+                pad(&badge, BADGE_W),
+                base.fg(Color::LightRed).add_modifier(Modifier::BOLD),
+            ),
+        ];
+        spans = cut_spans(spans, width.saturating_sub(AGE_W + 1));
+        let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+        let age = format!(
+            "{:>AGE_W$}",
+            format_age((self.now - wt.updated_at).num_seconds())
+        );
+        spans.push(Span::styled(
+            " ".repeat(width.saturating_sub(used + AGE_W)),
+            base,
+        ));
+        spans.push(Span::styled(age, dim));
+        let mut lines = vec![Line::from(cut_spans(spans, width))];
+
+        if wt.status == WorktreeStatus::Running {
+            let text = format!("     └ {}", wt.activity.as_deref().unwrap_or("working…"));
+            lines.push(Line::from(Span::styled(pad(&text, width), dim)));
+        }
+        lines
     }
 }
 
-/// Color for a PR status tag (per the fixed taxonomy).
+fn row_glyph(wt: &WorktreeView, spinner_frame: usize) -> (char, Color) {
+    match wt.status {
+        WorktreeStatus::Running => (spinner_glyph(spinner_frame), Color::Yellow),
+        WorktreeStatus::Deleting => (spinner_glyph(spinner_frame), Color::Red),
+        WorktreeStatus::NeedsReview => ('◆', Color::Magenta),
+        WorktreeStatus::CIFailing | WorktreeStatus::Error => ('✗', Color::Red),
+        WorktreeStatus::PRMerged => ('✓', Color::Green),
+        WorktreeStatus::Idle if is_automation(&wt.path) => ('⏱', Color::Cyan),
+        WorktreeStatus::Idle => ('●', Color::DarkGray),
+    }
+}
+
+/// DISCLAIMER: `WorktreeView` carries no automation marker (adding one is a
+/// protocol bump), so the list reads the `auto-` folder prefix the scheduler
+/// gives new automation worktrees; older bare-uuid ones show as plain idle.
+fn is_automation(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with("auto-"))
+}
+
+fn pr_label(wt: &WorktreeView) -> (String, Option<Color>) {
+    match (wt.pr_status, wt.pr_number) {
+        (PrStatus::Merged, _) => ("merged".into(), Some(pr_status_colors(&wt.pr_status))),
+        (PrStatus::Closed, _) => ("closed".into(), Some(pr_status_colors(&wt.pr_status))),
+        (_, Some(n)) => (format!("#{n}"), Some(Color::Reset)),
+        (_, None) => ("—".into(), None),
+    }
+}
+
+fn ci_glyph(pr: &PrStatus) -> (char, Color) {
+    match pr {
+        PrStatus::ChecksPassing | PrStatus::Approved => ('✓', pr_status_colors(pr)),
+        PrStatus::ChecksFailing => ('✗', pr_status_colors(pr)),
+        PrStatus::ChecksRunning => ('⟳', pr_status_colors(pr)),
+        _ => ('·', Color::DarkGray),
+    }
+}
+
 fn pr_status_colors(pr: &PrStatus) -> Color {
     match pr {
         PrStatus::Loading => Color::Cyan,
@@ -631,23 +339,157 @@ fn pr_status_colors(pr: &PrStatus) -> Color {
     }
 }
 
-/// Short human-readable tag for a PR status (kept short for the ~22-wide cell).
-fn pr_status_label(pr: &PrStatus) -> &'static str {
-    match pr {
-        PrStatus::Loading => "loading\u{2026}",
-        PrStatus::NoPr => "no PR",
-        PrStatus::Draft => "draft",
-        PrStatus::Open => "PR open",
-        PrStatus::ChecksRunning => "CI running",
-        PrStatus::ChecksFailing => "checks \u{2717}",
-        PrStatus::ChecksPassing => "checks \u{2713}",
-        PrStatus::Approved => "approved",
-        PrStatus::Merged => "merged",
-        PrStatus::Closed => "closed",
+pub fn format_age(secs: i64) -> String {
+    match secs {
+        ..=59 => "now".to_string(),
+        60..=3599 => format!("{}m", secs / 60),
+        3600..=86_399 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86_400),
     }
 }
 
-/// Truncate a string to at most `max` characters, appending `…` if truncated.
+pub fn top_bar_line(
+    worktrees: &[WorktreeView],
+    attention: &HashSet<PathBuf>,
+    spinner_frame: usize,
+    next_run: Option<&str>,
+    update: Option<&str>,
+) -> Line<'static> {
+    let count = |f: &dyn Fn(&WorktreeView) -> bool| worktrees.iter().filter(|w| f(w)).count();
+    let running = count(&|w| w.status == WorktreeStatus::Running);
+    let needs_you =
+        count(&|w| w.status == WorktreeStatus::NeedsReview || attention.contains(&w.path));
+    let ci_failing =
+        count(&|w| w.status == WorktreeStatus::CIFailing || w.pr_status == PrStatus::ChecksFailing);
+
+    let mut spans = vec![
+        Span::styled(
+            " karazhan ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(format!("  {} worktrees", worktrees.len())),
+    ];
+    let items = [
+        (running > 0).then(|| {
+            (
+                format!("{} {running} running", spinner_glyph(spinner_frame)),
+                Color::Yellow,
+            )
+        }),
+        (needs_you > 0).then(|| (format!("◆ {needs_you} needs you"), Color::Magenta)),
+        (ci_failing > 0).then(|| (format!("✗ {ci_failing} CI failing"), Color::Red)),
+        next_run.map(|next| (format!("⏱ next {next}"), Color::Cyan)),
+        update.map(|tag| (format!("karazhan {tag} available"), Color::DarkGray)),
+    ];
+    for (text, color) in items.into_iter().flatten() {
+        spans.push(Span::styled(
+            format!("  {text}"),
+            Style::default().fg(color),
+        ));
+    }
+    Line::from(spans)
+}
+
+pub fn next_automation(automations: &[AutomationView]) -> Option<&AutomationView> {
+    automations
+        .iter()
+        .filter(|a| a.enabled)
+        .filter_map(|a| a.next_run.map(|t| (t, a)))
+        .min_by_key(|(t, _)| *t)
+        .map(|(_, a)| a)
+}
+
+pub enum FooterBody<'a> {
+    Hints { term: bool, prefix: &'a str },
+    Message(&'a str),
+}
+
+pub fn footer_line(term: bool, body: FooterBody) -> Line<'static> {
+    let (chip, chip_bg) = if term {
+        (" TERM ", Color::Green)
+    } else {
+        (" NAV ", Color::Blue)
+    };
+    let mut spans = vec![
+        Span::styled(
+            chip,
+            Style::default()
+                .fg(Color::Black)
+                .bg(chip_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+    ];
+    match body {
+        FooterBody::Message(msg) => spans.push(Span::raw(format!(" {msg}"))),
+        FooterBody::Hints { term, prefix } => {
+            let hints: Vec<(String, &str)> = if term {
+                vec![
+                    (format!("{prefix} h"), "list"),
+                    (format!("{prefix} c"), "new session"),
+                    (format!("{prefix} 1-9"), "switch"),
+                    (format!("{prefix} x"), "kill"),
+                ]
+            } else {
+                [
+                    ("j/k", "move"),
+                    ("⏎", "attach"),
+                    ("n", "new"),
+                    ("c", "prompt"),
+                    ("p", "comments"),
+                    ("i", "fix CI"),
+                    ("d", "delete"),
+                    ("?", "help"),
+                    (prefix, "prefix"),
+                ]
+                .into_iter()
+                .map(|(k, d)| (k.to_string(), d))
+                .collect()
+            };
+            for (key, desc) in hints {
+                spans.push(Span::styled(
+                    format!(" {key}"),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled(
+                    format!(" {desc} "),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+        }
+    }
+    Line::from(spans)
+}
+
+fn cut_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
+    let mut left = max;
+    let mut out = Vec::new();
+    for span in spans {
+        if left == 0 {
+            break;
+        }
+        let n = span.content.chars().count();
+        if n <= left {
+            left -= n;
+            out.push(span);
+        } else {
+            let text: String = span.content.chars().take(left).collect();
+            out.push(Span::styled(text, span.style));
+            left = 0;
+        }
+    }
+    out
+}
+
+fn pad(s: &str, w: usize) -> String {
+    format!("{:<w$}", truncate(s, w))
+}
+
 /// The first 8 characters of the uuid a worktree folder ends with (`<uuid>`,
 /// `kara-<uuid>`, `auto-<name>-<uuid>`), so the prefix doesn't crowd it out;
 /// other folders give their own first 8.
@@ -661,6 +503,7 @@ fn short_id(folder: &str) -> String {
     id.chars().take(8).collect()
 }
 
+/// Truncate a string to at most `max` characters, appending `…` if truncated.
 fn truncate(s: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
@@ -674,13 +517,10 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
     use std::path::PathBuf;
 
     pub(crate) fn wv(project: &str, name: &str) -> WorktreeView {
@@ -709,34 +549,252 @@ pub(crate) mod tests {
         }
     }
 
-    fn names(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| s.to_string()).collect()
+    pub(crate) fn projs(items: &[&str]) -> Vec<ProjectInfo> {
+        items
+            .iter()
+            .map(|name| ProjectInfo {
+                name: name.to_string(),
+                path: PathBuf::from(format!("/wt/{name}/root")),
+            })
+            .collect()
+    }
+
+    fn render_list(
+        projects: &[ProjectInfo],
+        worktrees: &[WorktreeView],
+        repos: &HashMap<PathBuf, Option<String>>,
+        attention: &HashSet<PathBuf>,
+        selected: usize,
+        (w, h): (u16, u16),
+    ) -> Terminal<TestBackend> {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let now = worktrees.first().map_or_else(Utc::now, |wt| wt.updated_at);
+        let data = ListData {
+            projects,
+            worktrees,
+            repos,
+            attention,
+            spinner_frame: 0,
+            now,
+        };
+        terminal
+            .draw(|frame| {
+                let mut grid = GridView::new();
+                grid.selected = selected;
+                grid.render(frame, frame.area(), &data)
+            })
+            .unwrap();
+        terminal
+    }
+
+    pub(crate) fn buffer_lines(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
     }
 
     #[test]
-    fn card_shows_attention_marker() {
-        use ratatui::{backend::TestBackend, Terminal};
+    fn list_renders_rows_headers_and_activity() {
+        let t0 = chrono::Utc::now();
+        let ago = |mins: i64| t0 - chrono::Duration::minutes(mins);
+        let at = |name: &str, folder: &str| WorktreeView {
+            path: PathBuf::from(format!("/wt/core/{folder}")),
+            updated_at: t0,
+            ..wv("core", name)
+        };
+        let wts = vec![
+            WorktreeView {
+                branch: "master".into(),
+                ..at("Unnamed", "root")
+            },
+            WorktreeView {
+                status: WorktreeStatus::Running,
+                activity: Some("Editing grid.rs".into()),
+                pr_number: Some(123),
+                pr_status: PrStatus::ChecksRunning,
+                updated_at: ago(4),
+                ..at(
+                    "wide list layout",
+                    "kara-5e6f7a8b-0000-4000-8000-000000000000",
+                )
+            },
+            WorktreeView {
+                status: WorktreeStatus::NeedsReview,
+                pr_number: Some(98),
+                pr_status: PrStatus::ChecksFailing,
+                unresolved_comments: Some(3),
+                updated_at: ago(180),
+                ..at(
+                    "a name that is much too long to fit",
+                    "kara-9a8b7c6d-0000-4000-8000-000000000000",
+                )
+            },
+            WorktreeView {
+                pr_number: Some(77),
+                pr_status: PrStatus::Merged,
+                status: WorktreeStatus::PRMerged,
+                updated_at: ago(2 * 24 * 60),
+                ..at("shipped", "kara-11112222-0000-4000-8000-000000000000")
+            },
+            at(
+                "Mon 09:00 scout",
+                "auto-scout-1a2b3c4d-0000-4000-8000-000000000000",
+            ),
+        ];
+        let mut projects = projs(&["core", "empty"]);
+        projects[0].path = PathBuf::from("/wt/core/root");
+        let repos = HashMap::from([(projects[0].path.clone(), Some("owner/core".to_string()))]);
+        let terminal = render_list(&projects, &wts, &repos, &HashSet::new(), 1, (70, 9));
+        let lines = buffer_lines(&terminal);
+        let expected = [
+            "▾ core owner/core ────────────────────────────────────────────────── 5",
+            "  ● Unnamed                    root       master   ·               now",
+            "› ⠋ wide list layout           5e6f7a8b   #123     ⟳                4m",
+            "     └ Editing grid.rs",
+            "  ◆ a name that is much too l… 9a8b7c6d   #98      ✗ !3             3h",
+            "  ✓ shipped                    11112222   merged   ·                2d",
+            "  ⏱ Mon 09:00 scout            1a2b3c4d   —        ·               now",
+            "▾ empty ──────────────────────────────────────────────────────────── 0",
+            "   (no worktrees)",
+        ];
+        assert_eq!(lines, expected, "\n{}", lines.join("\n"));
+
+        let buf = terminal.backend().buffer();
+        for x in 0..70 {
+            assert_eq!(buf[(x, 2)].bg, Color::DarkGray, "selected row x={x}");
+            assert_eq!(buf[(x, 3)].bg, Color::DarkGray, "activity line x={x}");
+            assert_ne!(buf[(x, 4)].bg, Color::DarkGray, "unselected row x={x}");
+        }
+        assert_eq!(buf[(2, 2)].fg, Color::Yellow, "running spinner");
+        assert_eq!(buf[(2, 6)].fg, Color::Cyan, "automation glyph");
+    }
+
+    #[test]
+    fn narrow_list_keeps_age_at_the_right_edge() {
+        let mut wt = wv("p", "a long worktree name here");
+        wt.pr_number = Some(5);
+        let terminal = render_list(
+            &projs(&["p"]),
+            &[wt],
+            &HashMap::new(),
+            &HashSet::new(),
+            usize::MAX,
+            (MIN_LIST_WIDTH, 2),
+        );
+        let lines = buffer_lines(&terminal);
+        assert_eq!(lines[1], "  ● a long worktree name h  now");
+        assert_eq!(lines[1].chars().count(), MIN_LIST_WIDTH as usize);
+    }
+
+    #[test]
+    fn row_shows_attention_marker() {
         let wts = vec![wv("p", "rung"), wv("p", "quiet")];
         let attention = HashSet::from([wts[0].path.clone()]);
-        let mut terminal = Terminal::new(TestBackend::new(CELL_W * 2, 12)).unwrap();
-        terminal
-            .draw(|frame| {
-                GridView::new().render(frame, frame.area(), &names(&["p"]), &wts, 0, &attention)
-            })
-            .unwrap();
+        let terminal = render_list(
+            &projs(&["p"]),
+            &wts,
+            &HashMap::new(),
+            &attention,
+            1,
+            (70, 4),
+        );
         let buf = terminal.backend().buffer();
-        let marked: Vec<(u16, u16)> = buf
-            .content()
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.symbol() == "◆")
-            .map(|(i, c)| {
-                assert_eq!(c.fg, Color::LightMagenta);
-                buf.pos_of(i)
+        assert_eq!(buf[(0, 1)].symbol(), "◆");
+        assert_eq!(buf[(0, 1)].fg, Color::LightMagenta);
+        assert_eq!(buf[(0, 2)].symbol(), "›");
+    }
+
+    #[test]
+    fn list_scrolls_to_keep_selection_visible() {
+        let wts: Vec<_> = (0..10).map(|i| wv("p", &format!("w{i}"))).collect();
+        let terminal = render_list(
+            &projs(&["p"]),
+            &wts,
+            &HashMap::new(),
+            &HashSet::new(),
+            9,
+            (40, 4),
+        );
+        let lines = buffer_lines(&terminal);
+        assert!(lines[3].starts_with("› ● w9"), "{lines:?}");
+    }
+
+    #[test]
+    fn deleting_keeps_a_red_spinner() {
+        let wt = WorktreeView {
+            status: WorktreeStatus::Deleting,
+            ..wv("p", "x")
+        };
+        assert_eq!(row_glyph(&wt, 0), (spinner_glyph(0), Color::Red));
+    }
+
+    #[test]
+    fn pr_column_labels() {
+        let pr = |pr_status, pr_number| {
+            pr_label(&WorktreeView {
+                pr_status,
+                pr_number,
+                ..wv("p", "x")
             })
-            .collect();
-        assert_eq!(marked.len(), 1, "only the rung card is marked");
-        assert!(marked[0].0 < CELL_W, "the marker is on the first card");
+            .0
+        };
+        assert_eq!(pr(PrStatus::Open, Some(12)), "#12");
+        assert_eq!(pr(PrStatus::Merged, Some(12)), "merged");
+        assert_eq!(pr(PrStatus::Closed, Some(12)), "closed");
+        assert_eq!(pr(PrStatus::NoPr, None), "—");
+    }
+
+    #[test]
+    fn ci_glyphs() {
+        assert_eq!(ci_glyph(&PrStatus::Approved).0, '✓');
+        assert_eq!(ci_glyph(&PrStatus::ChecksPassing).0, '✓');
+        assert_eq!(ci_glyph(&PrStatus::ChecksFailing).0, '✗');
+        assert_eq!(ci_glyph(&PrStatus::ChecksRunning).0, '⟳');
+        assert_eq!(ci_glyph(&PrStatus::Open).0, '·');
+    }
+
+    #[test]
+    fn age_formats() {
+        assert_eq!(format_age(-5), "now");
+        assert_eq!(format_age(59), "now");
+        assert_eq!(format_age(4 * 60), "4m");
+        assert_eq!(format_age(3 * 3600 + 59), "3h");
+        assert_eq!(format_age(2 * 86_400), "2d");
+        assert_eq!(format_age(400 * 86_400), "400d");
+    }
+
+    #[test]
+    fn list_motion() {
+        assert_eq!(move_in_list(0, 3, Motion::Down), 1);
+        assert_eq!(move_in_list(2, 3, Motion::Down), 2);
+        assert_eq!(move_in_list(1, 3, Motion::Up), 0);
+        assert_eq!(move_in_list(0, 3, Motion::Up), 0);
+        assert_eq!(move_in_list(9, 3, Motion::Up), 1, "stale index clamps");
+        assert_eq!(move_in_list(2, 3, Motion::First), 0);
+        assert_eq!(move_in_list(0, 3, Motion::Last { count: None }), 2);
+        assert_eq!(move_in_list(0, 3, Motion::Last { count: Some(2) }), 1);
+        assert_eq!(move_in_list(0, 3, Motion::Last { count: Some(0) }), 0);
+        assert_eq!(move_in_list(0, 3, Motion::Last { count: Some(99) }), 2);
+        assert_eq!(move_in_list(5, 0, Motion::Down), 0);
+    }
+
+    #[test]
+    fn g_consumes_pending_count() {
+        let mut grid = GridView::new();
+        grid.push_digit(1);
+        grid.push_digit(2);
+        grid.apply(Motion::Last { count: None }, 20);
+        assert_eq!(grid.selected, 11);
+        assert_eq!(grid.pending_count, None);
+        grid.apply(Motion::Last { count: None }, 20);
+        assert_eq!(grid.selected, 19);
     }
 
     #[test]
@@ -749,395 +807,102 @@ pub(crate) mod tests {
         assert_eq!(short_id("karazhan-checkout"), "karazhan");
     }
 
-    /// The grid as the daemon orders a project: root, then a worktree made by
-    /// hand, then one an automation started (named `<Ddd HH:MM> <automation>`,
-    /// time first so it survives truncation).
     #[test]
-    fn grid_renders_root_manual_then_automation_worktrees() {
-        use ratatui::{backend::TestBackend, Terminal};
-        let at = |name: &str, folder: &str| WorktreeView {
-            path: PathBuf::from(format!("/wt/core/{folder}")),
-            ..wv("core", name)
+    fn top_bar_hides_zero_counts() {
+        let text = |line: Line| {
+            line.spans
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<String>()
         };
-        let wts = vec![
-            at("Unnamed", "core"),
-            at("Unnamed", "kara-5e6f7a8b-0000-4000-8000-000000000000"),
-            at(
-                "Mon 09:00 brick-scout",
-                "auto-brick-scout-1a2b3c4d-0000-4000-8000-000000000000",
-            ),
-        ];
-        let mut terminal = Terminal::new(TestBackend::new(CELL_W * 3, 6)).unwrap();
-        terminal
-            .draw(|frame| {
-                let mut grid = GridView::new();
-                grid.selected = usize::MAX;
-                grid.render(
-                    frame,
-                    frame.area(),
-                    &names(&["core"]),
-                    &wts,
-                    0,
-                    &HashSet::new(),
-                )
-            })
-            .unwrap();
-        let buf = terminal.backend().buffer();
-        let lines: Vec<String> = (0..buf.area.height)
-            .map(|y| {
-                (0..buf.area.width)
-                    .map(|x| buf[(x, y)].symbol())
-                    .collect::<String>()
-                    .trim_end()
-                    .to_string()
-            })
-            .collect();
-        let names_row = &lines[2];
-        let root = names_row.find("Unnamed core").expect("root card");
-        let manual = names_row
-            .find("Unnamed 5e6f7a8b")
-            .expect("manual card, uuid suffix");
-        let auto = names_row
-            .find("Mon 09:00 brick-s…")
-            .expect("automation card: run time first, long name truncated");
-        assert!(root < manual && manual < auto, "{names_row}");
-    }
-
-    #[test]
-    fn deleting_status_colors_are_red() {
+        let mut wts = vec![wv("p", "a"), wv("p", "b"), wv("p", "c")];
         assert_eq!(
-            status_colors(&WorktreeStatus::Deleting),
-            (Color::Red, Color::Red)
+            text(top_bar_line(&wts, &HashSet::new(), 0, None, None)),
+            " karazhan   3 worktrees"
+        );
+        wts[0].status = WorktreeStatus::Running;
+        wts[1].pr_status = PrStatus::ChecksFailing;
+        let attention = HashSet::from([wts[2].path.clone()]);
+        assert_eq!(
+            text(top_bar_line(&wts, &attention, 0, Some("scout Wed 09:00"), None)),
+            " karazhan   3 worktrees  ⠋ 1 running  ◆ 1 needs you  ✗ 1 CI failing  ⏱ next scout Wed 09:00"
         );
     }
 
-    // -----------------------------------------------------------------------
-    // Loading variant label + color
-    // -----------------------------------------------------------------------
-
     #[test]
-    fn pr_status_loading_label_is_loading_ellipsis() {
-        assert_eq!(pr_status_label(&PrStatus::Loading), "loading\u{2026}");
+    fn next_automation_is_the_soonest_enabled() {
+        let t = |h| {
+            chrono::FixedOffset::east_opt(0)
+                .unwrap()
+                .with_ymd_and_hms(2026, 1, 1, h, 0, 0)
+                .unwrap()
+        };
+        let a = |name: &str, enabled, next_run| AutomationView {
+            name: name.into(),
+            project: "p".into(),
+            enabled,
+            next_run,
+            last_fired: None,
+            last_outcome: None,
+            last_outcome_at: None,
+        };
+        use chrono::TimeZone;
+        let list = vec![
+            a("later", true, Some(t(9))),
+            a("off", false, Some(t(1))),
+            a("soon", true, Some(t(3))),
+            a("never", true, None),
+        ];
+        assert_eq!(
+            next_automation(&list).map(|a| a.name.as_str()),
+            Some("soon")
+        );
+        assert!(next_automation(&[]).is_none());
     }
 
     #[test]
-    fn pr_status_loading_color_is_cyan() {
-        assert_eq!(pr_status_colors(&PrStatus::Loading), Color::Cyan);
-    }
-
-    #[test]
-    fn group_by_project_follows_project_order() {
-        let projects = names(&["alpha", "beta"]);
-        let wts = vec![wv("alpha", "a1"), wv("alpha", "a2"), wv("beta", "b1")];
-        let groups = group_by_project(&projects, &wts);
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].project, "alpha");
-        assert_eq!(groups[0].len(), 2);
-        assert_eq!(groups[1].project, "beta");
-        assert_eq!(groups[1].len(), 1);
-        assert!(!groups[0].is_empty());
+    fn footer_shows_mode_and_hints_or_message() {
+        let text = |line: Line| {
+            line.spans
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<String>()
+        };
+        let nav = text(footer_line(
+            false,
+            FooterBody::Hints {
+                term: false,
+                prefix: "^a",
+            },
+        ));
+        assert!(nav.starts_with(" NAV   j/k move"), "{nav}");
+        assert!(
+            nav.contains("⏎ attach") && nav.contains("^a prefix"),
+            "{nav}"
+        );
+        let term = text(footer_line(
+            true,
+            FooterBody::Hints {
+                term: true,
+                prefix: "^a",
+            },
+        ));
+        assert!(term.starts_with(" TERM   ^a h list"), "{term}");
+        assert_eq!(
+            text(footer_line(false, FooterBody::Message("PR URL copied"))),
+            " NAV   PR URL copied"
+        );
     }
 
     #[test]
     fn group_by_project_includes_empty_project() {
-        // "beta" has no worktrees but still gets a (empty) group, in order.
-        let projects = names(&["alpha", "beta", "gamma"]);
-        let wts = vec![wv("alpha", "a1"), wv("gamma", "g1")];
-        let groups = group_by_project(&projects, &wts);
-        assert_eq!(groups.len(), 3);
-        assert_eq!(groups[0].project, "alpha");
-        assert_eq!(groups[0].len(), 1);
-        assert_eq!(groups[1].project, "beta");
-        assert!(groups[1].is_empty());
-        assert_eq!(groups[2].project, "gamma");
-        assert_eq!(groups[2].len(), 1);
-    }
-
-    #[test]
-    fn group_by_project_single_project() {
-        let projects = names(&["solo"]);
-        let wts = vec![wv("solo", "x"), wv("solo", "y")];
-        let groups = group_by_project(&projects, &wts);
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].len(), 2);
-    }
-
-    #[test]
-    fn group_by_project_no_projects() {
-        let projects: Vec<String> = vec![];
-        let wts: Vec<WorktreeView> = vec![];
-        assert!(group_by_project(&projects, &wts).is_empty());
-    }
-
-    #[test]
-    fn flat_index_maps_to_group_local_with_empty_in_middle() {
-        // "beta" (empty) sits between alpha and gamma; the flat index skips it.
-        let projects = names(&["alpha", "beta", "gamma"]);
-        let wts = vec![
-            wv("alpha", "a1"), // flat 0 -> (alpha, 0)
-            wv("alpha", "a2"), // flat 1 -> (alpha, 1)
-            wv("gamma", "g1"), // flat 2 -> (gamma, 0)
-            wv("gamma", "g2"), // flat 3 -> (gamma, 1)
-        ];
-        assert_eq!(
-            flat_to_group_local(&projects, &wts, 0),
-            Some(("alpha".to_string(), 0))
-        );
-        assert_eq!(
-            flat_to_group_local(&projects, &wts, 1),
-            Some(("alpha".to_string(), 1))
-        );
-        assert_eq!(
-            flat_to_group_local(&projects, &wts, 2),
-            Some(("gamma".to_string(), 0))
-        );
-        assert_eq!(
-            flat_to_group_local(&projects, &wts, 3),
-            Some(("gamma".to_string(), 1))
-        );
-        // Out of range.
-        assert_eq!(flat_to_group_local(&projects, &wts, 4), None);
-    }
-
-    #[test]
-    fn flat_concatenation_reproduces_project_ordered_input() {
-        let projects = names(&["alpha", "beta"]);
-        let wts = vec![wv("alpha", "a1"), wv("beta", "b1"), wv("beta", "b2")];
-        let groups = group_by_project(&projects, &wts);
-        let flat: Vec<&WorktreeView> = groups
-            .iter()
-            .flat_map(|g| g.worktrees.iter().copied())
-            .collect();
-        assert_eq!(flat.len(), wts.len());
-        for (i, wt) in wts.iter().enumerate() {
-            assert_eq!(flat[i].path, wt.path);
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // visual_rows tests
-    // -----------------------------------------------------------------------
-
-    // cols=3, project A has 2 worktrees (flat 0,1), project B has 4 (flat 2,3,4,5).
-    // Expected rows:
-    //   row 0: [0, 1]          (A's only row — partial)
-    //   row 1: [2, 3, 4]       (B's first row — full)
-    //   row 2: [5]             (B's second row — partial)
-    #[test]
-    fn visual_rows_multi_project_non_multiple_of_cols() {
-        let projects = names(&["A", "B"]);
-        let wts = vec![
-            wv("A", "a1"),
-            wv("A", "a2"),
-            wv("B", "b1"),
-            wv("B", "b2"),
-            wv("B", "b3"),
-            wv("B", "b4"),
-        ];
-        let rows = visual_rows(&projects, &wts, 3);
-        assert_eq!(rows.len(), 3, "expected 3 visual rows");
-        assert_eq!(rows[0], vec![0, 1]);
-        assert_eq!(rows[1], vec![2, 3, 4]);
-        assert_eq!(rows[2], vec![5]);
-    }
-
-    #[test]
-    fn visual_rows_single_project() {
-        let projects = names(&["solo"]);
-        let wts = vec![wv("solo", "x"), wv("solo", "y"), wv("solo", "z")];
-        // cols=2: [0,1], [2]
-        let rows = visual_rows(&projects, &wts, 2);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0], vec![0, 1]);
-        assert_eq!(rows[1], vec![2]);
-    }
-
-    #[test]
-    fn visual_rows_empty_middle_project_contributes_no_rows() {
-        // "beta" is empty; flat indices skip over it.
-        let projects = names(&["alpha", "beta", "gamma"]);
+        let projects = projs(&["alpha", "beta", "gamma"]);
         let wts = vec![wv("alpha", "a1"), wv("gamma", "g1"), wv("gamma", "g2")];
-        // flat: alpha=0, gamma=1,2
-        // cols=3: row0=[0] (alpha), row1=[1,2] (gamma)
-        let rows = visual_rows(&projects, &wts, 3);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0], vec![0]);
-        assert_eq!(rows[1], vec![1, 2]);
-    }
-
-    #[test]
-    fn visual_rows_cols_one_edge() {
-        // cols=1: every worktree is its own row.
-        let projects = names(&["p"]);
-        let wts = vec![wv("p", "w1"), wv("p", "w2"), wv("p", "w3")];
-        let rows = visual_rows(&projects, &wts, 1);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0], vec![0]);
-        assert_eq!(rows[1], vec![1]);
-        assert_eq!(rows[2], vec![2]);
-    }
-
-    #[test]
-    fn visual_rows_cols_zero_clamped_to_one() {
-        // cols=0 is clamped to 1; same result as cols=1.
-        let projects = names(&["p"]);
-        let wts = vec![wv("p", "w1"), wv("p", "w2")];
-        let rows = visual_rows(&projects, &wts, 0);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0], vec![0]);
-        assert_eq!(rows[1], vec![1]);
-    }
-
-    // -----------------------------------------------------------------------
-    // move_in_layout tests
-    // -----------------------------------------------------------------------
-
-    // Layout used by many tests below:
-    //   cols=3, A=[0,1], B=[2,3,4,5]
-    //   row 0: [0, 1]
-    //   row 1: [2, 3, 4]
-    //   row 2: [5]
-    fn make_rows_a2_b4() -> Vec<Vec<usize>> {
-        let projects = names(&["A", "B"]);
-        let wts = vec![
-            wv("A", "a1"),
-            wv("A", "a2"),
-            wv("B", "b1"),
-            wv("B", "b2"),
-            wv("B", "b3"),
-            wv("B", "b4"),
-        ];
-        visual_rows(&projects, &wts, 3)
-    }
-
-    // REGRESSION: Right from A's last cell (flat 1) must reach B's first (flat 2),
-    // not land on the same-row uniform jump that the old apply_motion used.
-    #[test]
-    fn right_from_last_of_partial_row_crosses_group_boundary() {
-        let rows = make_rows_a2_b4();
-        // flat 1 is the last cell of row 0 ([0,1]). Right → row1[0] = 2.
-        assert_eq!(move_in_layout(&rows, 1, Motion::Right), 2);
-    }
-
-    // REGRESSION: Down from flat 0 (A's row) → B's first row, clamped col.
-    // With uniform layout (old code, cols=3) Down from 0 = 0+3 = 3.
-    // Layout-aware: rows[0]=[0,1], rows[1]=[2,3,4] → col 0 → flat 2. Correct.
-    #[test]
-    fn down_from_a_row_lands_on_b_first_row_clamped_col() {
-        let rows = make_rows_a2_b4();
-        assert_eq!(move_in_layout(&rows, 0, Motion::Down), 2);
-        assert_eq!(move_in_layout(&rows, 1, Motion::Down), 3); // col 1 → rows[1][1]=3
-    }
-
-    #[test]
-    fn up_from_b_first_row_lands_on_a_clamped_col() {
-        let rows = make_rows_a2_b4();
-        // From flat 4 (row1, col2). Up → rows[0][min(2,1)=1] = 1.
-        assert_eq!(move_in_layout(&rows, 4, Motion::Up), 1);
-        // From flat 2 (row1, col0). Up → rows[0][0] = 0.
-        assert_eq!(move_in_layout(&rows, 2, Motion::Up), 0);
-    }
-
-    #[test]
-    fn left_within_row_does_not_cross_boundary() {
-        let rows = make_rows_a2_b4();
-        assert_eq!(move_in_layout(&rows, 3, Motion::Left), 2); // within B's row1
-    }
-
-    #[test]
-    fn left_at_first_cell_stays() {
-        let rows = make_rows_a2_b4();
-        assert_eq!(move_in_layout(&rows, 0, Motion::Left), 0);
-    }
-
-    #[test]
-    fn right_at_last_cell_stays() {
-        let rows = make_rows_a2_b4();
-        assert_eq!(move_in_layout(&rows, 5, Motion::Right), 5);
-    }
-
-    #[test]
-    fn down_at_last_row_stays() {
-        let rows = make_rows_a2_b4();
-        assert_eq!(move_in_layout(&rows, 5, Motion::Down), 5);
-    }
-
-    #[test]
-    fn up_at_first_row_stays() {
-        let rows = make_rows_a2_b4();
-        assert_eq!(move_in_layout(&rows, 0, Motion::Up), 0);
-        assert_eq!(move_in_layout(&rows, 1, Motion::Up), 1);
-    }
-
-    #[test]
-    fn first_jumps_to_flat_zero() {
-        let rows = make_rows_a2_b4();
-        assert_eq!(move_in_layout(&rows, 5, Motion::First), 0);
-    }
-
-    #[test]
-    fn last_none_jumps_to_last_cell() {
-        let rows = make_rows_a2_b4();
-        assert_eq!(move_in_layout(&rows, 0, Motion::Last { count: None }), 5);
-    }
-
-    #[test]
-    fn last_some_1_based_index() {
-        let rows = make_rows_a2_b4(); // 6 total cells
-        assert_eq!(move_in_layout(&rows, 0, Motion::Last { count: Some(1) }), 0);
-        assert_eq!(move_in_layout(&rows, 0, Motion::Last { count: Some(2) }), 1);
-        assert_eq!(move_in_layout(&rows, 0, Motion::Last { count: Some(3) }), 2);
-        assert_eq!(move_in_layout(&rows, 0, Motion::Last { count: Some(6) }), 5);
-        // Out-of-range clamps to last.
-        assert_eq!(
-            move_in_layout(&rows, 0, Motion::Last { count: Some(100) }),
-            5
-        );
-        // 0G clamps to 1 → first cell.
-        assert_eq!(move_in_layout(&rows, 5, Motion::Last { count: Some(0) }), 0);
-    }
-
-    // REGRESSION: round-trip Down then Up with non-uniform group sizes (cols=3,
-    // sizes [2,4]).  Old uniform code: Down from flat 0 would give 0+3=3; Up from
-    // 3 gives 3-3=0 ✓ (accidental). Layout-aware: Down(0)=2, Up(2)=0 ✓.
-    // The distinguishing case is Down from flat 1 (col 1 of row 0):
-    //   old code: 1+3=4; Up(4)=4-3=1 ✓ (still round-trips).
-    //   But Down from flat 1 should go to rows[1][1]=3, not 4.
-    //   Then Up(3)=rows[0][min(1,1)]=1 ✓ — round-trips correctly.
-    #[test]
-    fn round_trip_down_up_with_non_uniform_groups() {
-        let rows = make_rows_a2_b4();
-        let after_down = move_in_layout(&rows, 1, Motion::Down);
-        assert_eq!(after_down, 3); // layout-aware, NOT 4 (old uniform mistake)
-        let after_up = move_in_layout(&rows, after_down, Motion::Up);
-        assert_eq!(after_up, 1); // round-trips back
-    }
-
-    // Resize: same logical worktree remains reachable after cols change.
-    // Layout: A=[0,1], B=[2,3,4,5].
-    //   cols=3: rows = [0,1], [2,3,4], [5]  → flat 3 is at row1 col1.
-    //   cols=2: rows = [0,1], [2,3], [4,5]  → flat 3 is at row1 col1.
-    // Both are in-range so no out-of-range jump.
-    #[test]
-    fn resize_no_out_of_range_selection() {
-        let projects = names(&["A", "B"]);
-        let wts = vec![
-            wv("A", "a1"),
-            wv("A", "a2"),
-            wv("B", "b1"),
-            wv("B", "b2"),
-            wv("B", "b3"),
-            wv("B", "b4"),
-        ];
-        let rows3 = visual_rows(&projects, &wts, 3);
-        let rows2 = visual_rows(&projects, &wts, 2);
-        // flat 3 should be locatable in both layouts.
-        let found3 = rows3.iter().any(|row| row.contains(&3));
-        let found2 = rows2.iter().any(|row| row.contains(&3));
-        assert!(found3, "flat 3 must appear in cols=3 layout");
-        assert!(found2, "flat 3 must appear in cols=2 layout");
-        // Down from flat 1 in cols=3 should NOT produce out-of-range index.
-        let next = move_in_layout(&rows3, 1, Motion::Down);
-        assert!(next < wts.len(), "result must be a valid flat index");
+        let groups = group_by_project(&projects, &wts);
+        let sizes: Vec<_> = groups
+            .iter()
+            .map(|g| (g.project.name.as_str(), g.worktrees.len()))
+            .collect();
+        assert_eq!(sizes, [("alpha", 1), ("beta", 0), ("gamma", 2)]);
     }
 }

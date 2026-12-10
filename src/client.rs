@@ -139,8 +139,8 @@ pub fn supervisor_msg_to_app_event(msg: SupervisorMsg) -> AppEvent {
             worktree_path,
             message,
         },
-        // Replies only reach the connection that asked, and the TUI never asks.
-        SupervisorMsg::Automations { .. } | SupervisorMsg::AutomationRun { .. } => AppEvent::Tick,
+        SupervisorMsg::Automations { automations } => AppEvent::Automations(automations),
+        SupervisorMsg::AutomationRun { .. } => AppEvent::Tick,
     }
 }
 

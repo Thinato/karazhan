@@ -1,23 +1,10 @@
-//! Vim-motion navigation for the 2D worktree grid.
-//!
-//! Motion semantics (implemented layout-aware in `grid::move_in_layout`):
-//!
-//! - `h` (left): move to the previous cell; crosses project-group row boundaries
-//!   in reading order; clamps at the first cell.
-//! - `l` (right): move to the next cell; crosses project-group row boundaries;
-//!   clamps at the last cell.
-//! - `j` (down): move down one visual row within the same column (clamped to the
-//!   last row's length); respects per-group wrapping.
-//! - `k` (up): move up one visual row; clamps at the top row.
-//! - `g`: jump to first item (index 0).
-//! - `G`: jump to last item, or to the nth item when a numeric count prefix is
-//!   supplied (`nG`) — 1-based, clamped to the valid range.
+//! Vim-motion navigation for the flat worktree list (see `grid::move_in_list`):
+//! `j`/`k` move down/up and clamp at the ends, `g` jumps to the first item,
+//! `G` to the last or, with a count prefix (`nG`), to the nth (1-based, clamped).
 
 /// A single vim-motion action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Motion {
-    Left,
-    Right,
     Up,
     Down,
     First,

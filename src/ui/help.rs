@@ -80,7 +80,12 @@ fn help_lines(prefix: &str) -> Vec<Line<'static>> {
         kv("Enter   ", "new worktree from selected prompt", key, desc),
         kv("n / a   ", "create a new prompt", key, desc),
         kv("e       ", "edit selected prompt in $EDITOR", key, desc),
-        kv("r       ", "reload prompts from disk (pick up new ones)", key, desc),
+        kv(
+            "r       ",
+            "reload prompts from disk (pick up new ones)",
+            key,
+            desc,
+        ),
         Line::from(""),
         Line::from(Span::styled(
             "  (filter mode)  Esc: clear filter  Backspace: delete char",
@@ -94,10 +99,8 @@ fn help_lines(prefix: &str) -> Vec<Line<'static>> {
         // ── Grid view ───────────────────────────────────────────────────────
         Line::from(Span::styled("Grid view", header)),
         Line::from(""),
-        kv("h / ←   ", "move selection left", key, desc),
         kv("j / ↓   ", "move selection down", key, desc),
         kv("k / ↑   ", "move selection up", key, desc),
-        kv("l / →   ", "move selection right", key, desc),
         kv("g       ", "jump to first worktree", key, desc),
         kv("G       ", "jump to last worktree", key, desc),
         kv(
@@ -140,7 +143,7 @@ fn help_lines(prefix: &str) -> Vec<Line<'static>> {
         ),
         kv(
             "< / >   ",
-            "widen / narrow the terminal pane by 5% (Ctrl: 1%)",
+            "widen / narrow the terminal pane by 5 columns (Ctrl: 1)",
             key,
             desc,
         ),
@@ -153,7 +156,7 @@ fn help_lines(prefix: &str) -> Vec<Line<'static>> {
         ),
         Line::from(""),
         Line::from(Span::styled(
-            "  the grid is grouped by project (header + divider per project); motion is continuous.",
+            "  one row per worktree, grouped by project; j/k run through every project.",
             dim,
         )),
         Line::from(Span::styled(
@@ -171,7 +174,7 @@ fn help_lines(prefix: &str) -> Vec<Line<'static>> {
         pk("c", "create a terminal session for the selected worktree"),
         pk("1-9", "switch to session 1-9"),
         pk("x", "kill the current session"),
-        pk("h", "focus the grid"),
+        pk("h", "focus the worktree list"),
         pk("l", "focus the terminal (Enter also works from the grid)"),
         pk(prefix, "send a literal prefix to the shell"),
         Line::from(Span::styled(

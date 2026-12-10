@@ -10,23 +10,23 @@ use crossterm::terminal::{
 };
 use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Style};
-use ratatui::widgets::{Block, Paragraph};
-use ratatui::Terminal;
+use ratatui::layout::{Constraint, Layout};
+use ratatui::widgets::Block;
+use ratatui::{Frame, Terminal};
 use std::collections::{HashMap, HashSet};
 use std::io::Stdout;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::client::SupervisorClient;
 use crate::commands::{self, CommandId, NewWorktreeModal, Palette, WorktreeChoice};
 use crate::config::Config;
-use crate::ipc::{BuiltinKind, ClientMsg, ProjectInfo, TermCmd, WorktreeView};
-use crate::ui::grid::GridView;
+use crate::ipc::{AutomationView, BuiltinKind, ClientMsg, ProjectInfo, TermCmd, WorktreeView};
+use crate::ui::grid::{self, GridView};
 use crate::ui::keymap::{clamp_selection, Motion};
 use crate::ui::library::{LibraryMode, LibraryView, SelectedPrompt};
-use crate::ui::terminal::{key_to_bytes, split_grid_pane};
+use crate::ui::terminal::{key_to_bytes, split_list_pane};
 use crate::worktree::WorktreeStatus;
 
 #[derive(Debug)]
@@ -104,6 +104,7 @@ pub enum AppEvent {
     },
     /// A newer release tag exists on GitHub (startup check).
     UpdateAvailable(String),
+    Automations(Vec<AutomationView>),
 }
 
 /// Top-level view the application is currently showing.
@@ -236,10 +237,10 @@ pub struct App {
     /// grouping (so zero-worktree projects still get a header), the new-worktree
     /// modal's project picker, and the library's per-project prompt stores.
     projects: Vec<ProjectInfo>,
-    /// Transient status message shown in the status line.
+    /// Transient status message shown in the footer.
     /// Persists until replaced or explicitly cleared.
     status_message: Option<String>,
-    /// Newer release tag, shown in the idle status line until restart.
+    /// Newer release tag, shown in the top bar until restart.
     update_available: Option<String>,
     /// Thin-client handle to the supervisor daemon.
     client: SupervisorClient,
@@ -268,12 +269,10 @@ pub struct App {
     /// Monotonic counter advanced on every tick; drives the Running spinner
     /// animation.  Wraps harmlessly.
     spinner_frame: usize,
-    /// Width of the Grid-view terminal pane in percent of the terminal width.
-    /// Adjustable with `<`/`>` (±5) and `Ctrl-<`/`Ctrl->` (±1), within 10..=80.
-    pane_pct: u16,
-    /// Last rendered terminal width, captured each draw so the grid column math
-    /// in key handlers (which have no frame) matches the rendered split.
-    last_term_width: u16,
+    list_width: u16,
+    repos: HashMap<PathBuf, Option<String>>,
+    automations: Vec<AutomationView>,
+    automations_polled: Option<Instant>,
     /// Which Grid-view side receives keys.
     focus: Focus,
     /// The prefix key was pressed and the next key is a pane command.
@@ -329,8 +328,10 @@ impl App {
             pending_delete: None,
             confirm_new_worktree: None,
             spinner_frame: 0,
-            pane_pct: crate::ui::terminal::DEFAULT_PANE_PCT,
-            last_term_width: 120,
+            list_width: grid::DEFAULT_LIST_WIDTH,
+            repos: HashMap::new(),
+            automations: Vec::new(),
+            automations_polled: None,
             focus: Focus::Nav,
             prefix_pending: false,
             prefix,
@@ -359,94 +360,8 @@ impl App {
 
         while self.running {
             self.sync_attachment().await;
-            terminal.draw(|frame| {
-                let area = frame.area();
-                // Remember terminal width so key handlers (no frame) compute the
-                // same grid split as the renderer.
-                self.last_term_width = area.width;
-                match self.view {
-                    View::Library => self.library.render(frame),
-                    View::Grid => {
-                        let [main, bar] =
-                            Layout::vertical([Constraint::Min(0), Constraint::Length(1)])
-                                .areas(area);
-                        let (grid_area, pane_area) = split_grid_pane(main, self.pane_pct);
-
-                        // The grid groups by project NAME; derive the ordered
-                        // name list from the ProjectInfo snapshot.
-                        let project_names: Vec<String> =
-                            self.projects.iter().map(|p| p.name.clone()).collect();
-                        self.grid.render(
-                            frame,
-                            grid_area,
-                            &project_names,
-                            &self.worktrees,
-                            self.spinner_frame,
-                            &self.attention,
-                        );
-
-                        let inner = Block::bordered().inner(pane_area);
-                        self.pane_inner = (inner.height, inner.width);
-                        match &self.attached {
-                            Some((path, slot)) => crate::ui::terminal::render_term(
-                                frame,
-                                pane_area,
-                                self.term.as_ref().map(|t| t.screen()),
-                                &crate::ui::terminal::pane_title(
-                                    self.term_slots.get(path).map_or(&[], Vec::as_slice),
-                                    *slot,
-                                ),
-                                self.focus == Focus::Term,
-                            ),
-                            None => crate::ui::terminal::render_hint(
-                                frame,
-                                pane_area,
-                                &self.prefix_label(),
-                            ),
-                        }
-                        frame.render_widget(
-                            Paragraph::new(self.build_status_text())
-                                .style(Style::default().fg(Color::DarkGray)),
-                            bar,
-                        );
-                    }
-                }
-
-                // Render help overlay on top of whatever view is active.
-                if self.show_help {
-                    crate::ui::help::render_help(frame, area, &self.prefix_label());
-                }
-
-                // Render the command palette on top of everything else.
-                if let Some(palette) = &self.palette {
-                    crate::ui::palette::render_palette(frame, area, palette);
-                }
-
-                // Render the new-worktree modal last (above palette/help).
-                if let Some(modal) = &self.new_worktree {
-                    crate::ui::palette::render_new_worktree(frame, area, modal);
-                }
-
-                // Render the add-project path input on top of everything.
-                if let Some(input) = &self.add_project_input {
-                    crate::ui::palette::render_add_project(frame, area, input);
-                }
-
-                // Render the delete-confirmation modal last (topmost).
-                if let Some(target) = &self.pending_delete {
-                    crate::ui::palette::render_confirm_delete(frame, area, &target.name);
-                }
-
-                // Render the new-worktree-from-prompt confirmation modal (topmost).
-                if let Some(cnw) = &self.confirm_new_worktree {
-                    crate::ui::palette::render_confirm_new_worktree(
-                        frame,
-                        area,
-                        &cnw.title,
-                        &cnw.project,
-                    );
-                }
-            })?;
+            self.poll_automations().await;
+            terminal.draw(|frame| self.draw(frame))?;
 
             tokio::select! {
                 maybe_event = crossterm_events.next() => {
@@ -487,6 +402,103 @@ impl App {
         // Clean quit: just drop the client (closing the socket).  The daemon
         // keeps running — agent sessions and the watcher survive.
         Ok(())
+    }
+
+    fn draw(&mut self, frame: &mut Frame) {
+        let area = frame.area();
+        match self.view {
+            View::Library => self.library.render(frame),
+            View::Grid => {
+                let [top, main, bar] = Layout::vertical([
+                    Constraint::Length(1),
+                    Constraint::Min(0),
+                    Constraint::Length(1),
+                ])
+                .areas(area);
+                let (list_area, pane_area) = split_list_pane(main, self.list_width);
+
+                let next_run = grid::next_automation(&self.automations).and_then(|a| {
+                    a.next_run.map(|t| {
+                        format!(
+                            "{} {}",
+                            a.name,
+                            t.with_timezone(&chrono::Local).format("%a %H:%M")
+                        )
+                    })
+                });
+                frame.render_widget(
+                    grid::top_bar_line(
+                        &self.worktrees,
+                        &self.attention,
+                        self.spinner_frame,
+                        next_run.as_deref(),
+                        self.update_available.as_deref(),
+                    ),
+                    top,
+                );
+                self.grid.render(
+                    frame,
+                    list_area,
+                    &grid::ListData {
+                        projects: &self.projects,
+                        worktrees: &self.worktrees,
+                        repos: &self.repos,
+                        attention: &self.attention,
+                        spinner_frame: self.spinner_frame,
+                        now: Utc::now(),
+                    },
+                );
+
+                let inner = Block::bordered().inner(pane_area);
+                self.pane_inner = (inner.height, inner.width);
+                match &self.attached {
+                    Some((path, slot)) => crate::ui::terminal::render_term(
+                        frame,
+                        pane_area,
+                        self.term.as_ref().map(|t| t.screen()),
+                        &crate::ui::terminal::pane_title(
+                            self.term_slots.get(path).map_or(&[], Vec::as_slice),
+                            *slot,
+                        ),
+                        self.focus == Focus::Term,
+                    ),
+                    None => {
+                        crate::ui::terminal::render_hint(frame, pane_area, &self.prefix_label())
+                    }
+                }
+                frame.render_widget(self.footer(), bar);
+            }
+        }
+
+        // Render help overlay on top of whatever view is active.
+        if self.show_help {
+            crate::ui::help::render_help(frame, area, &self.prefix_label());
+        }
+
+        // Render the command palette on top of everything else.
+        if let Some(palette) = &self.palette {
+            crate::ui::palette::render_palette(frame, area, palette);
+        }
+
+        // Render the new-worktree modal last (above palette/help).
+        if let Some(modal) = &self.new_worktree {
+            crate::ui::palette::render_new_worktree(frame, area, modal);
+        }
+
+        // Render the add-project path input on top of everything.
+        if let Some(input) = &self.add_project_input {
+            crate::ui::palette::render_add_project(frame, area, input);
+        }
+
+        // Render the delete-confirmation modal last (topmost).
+        if let Some(target) = &self.pending_delete {
+            crate::ui::palette::render_confirm_delete(frame, area, &target.name);
+        }
+
+        // Render the new-worktree-from-prompt confirmation modal (topmost).
+        if let Some(cnw) = &self.confirm_new_worktree {
+            crate::ui::palette::render_confirm_new_worktree(frame, area, &cnw.title, &cnw.project);
+        }
     }
 
     /// Suspend the TUI, run `$EDITOR <path>` against the terminal, then restore
@@ -552,31 +564,31 @@ impl App {
     }
 
     // -----------------------------------------------------------------------
-    // Status line
+    // Footer
     // -----------------------------------------------------------------------
 
-    fn build_status_text(&self) -> String {
-        if self.grid_mode == GridMode::NameInput {
-            return format!(
-                "[daemon]  rename worktree: {}█  Enter: save  Esc: cancel",
+    fn footer(&self) -> ratatui::text::Line<'static> {
+        let input = match self.grid_mode {
+            GridMode::NameInput => Some(format!(
+                "rename worktree: {}█  Enter: save  Esc: cancel",
                 self.prompt_input
-            );
-        }
-        if self.grid_mode == GridMode::PromptInput {
-            return format!(
-                "[daemon]  prompt: {}█  Enter: run  Esc: cancel",
+            )),
+            GridMode::PromptInput => Some(format!(
+                "prompt: {}█  Enter: run  Esc: cancel",
                 self.prompt_input
-            );
-        }
-        if let Some(ref msg) = self.status_message {
-            return format!("[daemon]  {msg}");
-        }
-        match &self.update_available {
-            Some(tag) => {
-                format!("[daemon]  Tab: switch view  ?: help  q: quit  ·  karazhan {tag} available")
-            }
-            None => "[daemon]  Tab: switch view  ?: help  q: quit".to_string(),
-        }
+            )),
+            GridMode::Normal => None,
+        };
+        let prefix = self.prefix_label();
+        let term = self.focus == Focus::Term;
+        let body = match input.as_deref().or(self.status_message.as_deref()) {
+            Some(msg) => grid::FooterBody::Message(msg),
+            None => grid::FooterBody::Hints {
+                term,
+                prefix: &prefix,
+            },
+        };
+        grid::footer_line(term, body)
     }
 
     // -----------------------------------------------------------------------
@@ -1122,11 +1134,11 @@ impl App {
             }
             CommandId::WidenDetail => {
                 self.view = View::Grid;
-                self.adjust_pane_pct(5);
+                self.adjust_list_width(-5);
             }
             CommandId::NarrowDetail => {
                 self.view = View::Grid;
-                self.adjust_pane_pct(-5);
+                self.adjust_list_width(5);
             }
             CommandId::CopyResumeCommand => {
                 self.view = View::Grid;
@@ -1298,16 +1310,7 @@ impl App {
             return;
         }
 
-        // Derive `cols` from the same split the renderer uses, so motion and
-        // render agree on the column count.
-        let cols = {
-            let grid_w = split_grid_pane(Rect::new(0, 0, self.last_term_width, 1), self.pane_pct)
-                .0
-                .width;
-            crate::ui::grid::GridView::cols_for_width(grid_w)
-        };
-
-        let project_names: Vec<String> = self.projects.iter().map(|p| p.name.clone()).collect();
+        let total = self.worktrees.len();
 
         match code {
             KeyCode::Char(ch @ '0'..='9') => {
@@ -1315,38 +1318,20 @@ impl App {
                 self.grid.push_digit(d);
             }
 
-            KeyCode::Char('h') | KeyCode::Left => {
-                self.grid.clear_pending_count();
-                self.grid
-                    .apply(Motion::Left, &project_names, &self.worktrees, cols);
-            }
-            KeyCode::Char('l') | KeyCode::Right => {
-                self.grid.clear_pending_count();
-                self.grid
-                    .apply(Motion::Right, &project_names, &self.worktrees, cols);
-            }
             KeyCode::Char('j') | KeyCode::Down => {
                 self.grid.clear_pending_count();
-                self.grid
-                    .apply(Motion::Down, &project_names, &self.worktrees, cols);
+                self.grid.apply(Motion::Down, total);
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 self.grid.clear_pending_count();
-                self.grid
-                    .apply(Motion::Up, &project_names, &self.worktrees, cols);
+                self.grid.apply(Motion::Up, total);
             }
             KeyCode::Char('g') => {
                 self.grid.clear_pending_count();
-                self.grid
-                    .apply(Motion::First, &project_names, &self.worktrees, cols);
+                self.grid.apply(Motion::First, total);
             }
             KeyCode::Char('G') => {
-                self.grid.apply(
-                    Motion::Last { count: None },
-                    &project_names,
-                    &self.worktrees,
-                    cols,
-                );
+                self.grid.apply(Motion::Last { count: None }, total);
             }
 
             KeyCode::Char('r') => {
@@ -1414,12 +1399,10 @@ impl App {
                 self.execute_command(CommandId::CopyResumeCommand).await;
             }
 
-            // Terminal-pane resize.  `<` widens / `>` narrows by 5%; with Ctrl,
-            // by 1% (fine).  `<` = wider (the divider moves left).
             KeyCode::Char('<') => {
                 self.grid.clear_pending_count();
                 if modifiers.contains(KeyModifiers::CONTROL) {
-                    self.adjust_pane_pct(1);
+                    self.adjust_list_width(-1);
                 } else {
                     self.execute_command(CommandId::WidenDetail).await;
                 }
@@ -1427,7 +1410,7 @@ impl App {
             KeyCode::Char('>') => {
                 self.grid.clear_pending_count();
                 if modifiers.contains(KeyModifiers::CONTROL) {
-                    self.adjust_pane_pct(-1);
+                    self.adjust_list_width(1);
                 } else {
                     self.execute_command(CommandId::NarrowDetail).await;
                 }
@@ -1664,10 +1647,22 @@ impl App {
         self.set_status("resuming session…");
     }
 
-    /// Nudge the terminal-pane width by `delta` percentage points, within 10..=80.
-    fn adjust_pane_pct(&mut self, delta: i16) {
-        self.pane_pct = (self.pane_pct as i16 + delta).clamp(10, 80) as u16;
-        self.set_status(format!("pane width: {}%", self.pane_pct));
+    fn adjust_list_width(&mut self, delta: i16) {
+        self.list_width = (self.list_width as i16 + delta)
+            .clamp(grid::MIN_LIST_WIDTH as i16, grid::MAX_LIST_WIDTH as i16)
+            as u16;
+        self.set_status(format!("list width: {}", self.list_width));
+    }
+
+    async fn poll_automations(&mut self) {
+        if self
+            .automations_polled
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
+            return;
+        }
+        self.automations_polled = Some(Instant::now());
+        self.client.send(ClientMsg::ListAutomations).await;
     }
 
     async fn send_set_worktree_name(&mut self, name: String) {
@@ -1715,6 +1710,11 @@ impl App {
                 projects,
                 worktrees,
             } => {
+                for p in &projects {
+                    self.repos.entry(p.path.clone()).or_insert_with(|| {
+                        crate::projects::git_owner_repo(&p.path).map(|(o, r)| format!("{o}/{r}"))
+                    });
+                }
                 self.projects = projects;
                 // Rebuild the library's per-project prompt stores from the new
                 // project list (reads <project>/.karazhan/prompts/ per project).
@@ -1859,6 +1859,7 @@ impl App {
                 self.set_status(message);
             }
             AppEvent::UpdateAvailable(tag) => self.update_available = Some(tag),
+            AppEvent::Automations(automations) => self.automations = automations,
         }
     }
 
@@ -2266,27 +2267,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pane_resize_keys_step_and_clamp() {
+    async fn resize_keys_change_the_list_width_in_columns() {
         let (mut app, _rx) = grid_app();
         let press = |ch, mods| Event::Key(KeyEvent::new(KeyCode::Char(ch), mods));
         let none = KeyModifiers::NONE;
         let ctrl = KeyModifiers::CONTROL;
-        assert_eq!(app.pane_pct, 60);
+        assert_eq!(app.list_width, 70);
         app.handle_crossterm_event(press('<', none)).await;
-        assert_eq!(app.pane_pct, 65);
+        assert_eq!(app.list_width, 65, "< widens the terminal");
         app.handle_crossterm_event(press('>', none)).await;
-        assert_eq!(app.pane_pct, 60);
+        assert_eq!(app.list_width, 70);
         app.handle_crossterm_event(press('<', ctrl)).await;
-        assert_eq!(app.pane_pct, 61);
+        assert_eq!(app.list_width, 69);
         app.handle_crossterm_event(press('>', ctrl)).await;
-        assert_eq!(app.pane_pct, 60);
-        app.pane_pct = 78;
-        app.handle_crossterm_event(press('<', none)).await;
-        assert_eq!(app.pane_pct, 80);
-        app.pane_pct = 12;
+        assert_eq!(app.list_width, 70);
+        app.list_width = 98;
         app.handle_crossterm_event(press('>', none)).await;
-        assert_eq!(app.pane_pct, 10);
-        assert_eq!(app.status_message.as_deref(), Some("pane width: 10%"));
+        assert_eq!(app.list_width, 100);
+        app.list_width = 33;
+        app.handle_crossterm_event(press('<', none)).await;
+        assert_eq!(app.list_width, 31);
+        assert_eq!(app.status_message.as_deref(), Some("list width: 31"));
+    }
+
+    #[tokio::test]
+    async fn list_keys_move_through_every_project() {
+        let (mut app, _rx) = grid_app();
+        app.projects = crate::ui::grid::tests::projs(&["a", "b"]);
+        app.worktrees = vec![
+            crate::ui::grid::tests::wv("a", "1"),
+            crate::ui::grid::tests::wv("b", "2"),
+            crate::ui::grid::tests::wv("b", "3"),
+        ];
+        let press = |ch| Event::Key(key(KeyCode::Char(ch)));
+        app.handle_crossterm_event(press('j')).await;
+        app.handle_crossterm_event(press('j')).await;
+        assert_eq!(app.grid.selected, 2);
+        app.handle_crossterm_event(press('l')).await;
+        assert_eq!(app.grid.selected, 2, "l no longer moves");
+        app.handle_crossterm_event(press('k')).await;
+        assert_eq!(app.grid.selected, 1);
+        app.handle_crossterm_event(press('g')).await;
+        assert_eq!(app.grid.selected, 0);
+        app.handle_crossterm_event(press('G')).await;
+        assert_eq!(app.grid.selected, 2);
+        app.handle_crossterm_event(press('2')).await;
+        app.handle_crossterm_event(press('G')).await;
+        assert_eq!(app.grid.selected, 1);
+    }
+
+    #[test]
+    fn grid_view_renders_top_bar_list_pane_and_footer() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let (mut app, _rx) = grid_app();
+        app.projects = crate::ui::grid::tests::projs(&["core"]);
+        let mut running = crate::ui::grid::tests::wv("core", "wide list layout");
+        running.status = WorktreeStatus::Running;
+        app.worktrees = vec![crate::ui::grid::tests::wv("core", "docs"), running];
+        let mut terminal = Terminal::new(TestBackend::new(110, 8)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let lines = crate::ui::grid::tests::buffer_lines(&terminal);
+        assert!(
+            lines[0].starts_with(" karazhan   2 worktrees  ⠋ 1 running"),
+            "{lines:#?}"
+        );
+        assert!(lines[1].starts_with("▾ core ───"), "{lines:#?}");
+        assert!(lines[2].starts_with("› ● docs"), "{lines:#?}");
+        assert_eq!(
+            lines[1].chars().nth(71),
+            Some('╭'),
+            "pane after a 1-column gap"
+        );
+        assert!(lines[7].starts_with(" NAV   j/k move"), "{lines:#?}");
+        assert_eq!(app.pane_inner, (4, 37));
     }
 
     #[tokio::test]
