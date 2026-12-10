@@ -11,7 +11,7 @@ use crossterm::terminal::{
 use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout};
-use ratatui::widgets::Block;
+use ratatui::widgets::{Block, Paragraph};
 use ratatui::{Frame, Terminal};
 use std::collections::{HashMap, HashSet};
 use std::io::Stdout;
@@ -26,7 +26,7 @@ use crate::ipc::{AutomationView, BuiltinKind, ClientMsg, ProjectInfo, TermCmd, W
 use crate::ui::grid::{self, GridView};
 use crate::ui::keymap::{clamp_selection, Motion};
 use crate::ui::library::{LibraryMode, LibraryView, SelectedPrompt};
-use crate::ui::terminal::{key_to_bytes, split_list_pane};
+use crate::ui::terminal::{grid_areas, key_to_bytes};
 use crate::worktree::WorktreeStatus;
 
 #[derive(Debug)]
@@ -415,7 +415,9 @@ impl App {
                     Constraint::Length(1),
                 ])
                 .areas(area);
-                let (list_area, pane_area) = split_list_pane(main, self.list_width);
+                let areas = grid_areas(main, self.list_width);
+                let pane_area = areas.pane;
+                let now = Utc::now();
 
                 let next_run = grid::next_automation(&self.automations).and_then(|a| {
                     a.next_run.map(|t| {
@@ -438,16 +440,32 @@ impl App {
                 );
                 self.grid.render(
                     frame,
-                    list_area,
+                    areas.list,
                     &grid::ListData {
                         projects: &self.projects,
                         worktrees: &self.worktrees,
                         repos: &self.repos,
                         attention: &self.attention,
                         spinner_frame: self.spinner_frame,
-                        now: Utc::now(),
+                        now,
+                        compact: areas.detail.is_some(),
                     },
                 );
+                if let (Some(detail), Some(wt)) =
+                    (areas.detail, self.worktrees.get(self.grid.selected))
+                {
+                    let is_root = self.projects.iter().any(|p| p.path == wt.path);
+                    frame.render_widget(
+                        Paragraph::new(grid::detail_lines(
+                            wt,
+                            is_root,
+                            now,
+                            self.spinner_frame,
+                            detail.width as usize,
+                        )),
+                        detail,
+                    );
+                }
 
                 let inner = Block::bordered().inner(pane_area);
                 self.pane_inner = (inner.height, inner.width);
@@ -2317,14 +2335,14 @@ mod tests {
     }
 
     #[test]
-    fn grid_view_renders_top_bar_list_pane_and_footer() {
+    fn grid_view_switches_layout_with_the_width() {
         use ratatui::{backend::TestBackend, Terminal};
         let (mut app, _rx) = grid_app();
         app.projects = crate::ui::grid::tests::projs(&["core"]);
         let mut running = crate::ui::grid::tests::wv("core", "wide list layout");
         running.status = WorktreeStatus::Running;
         app.worktrees = vec![crate::ui::grid::tests::wv("core", "docs"), running];
-        let mut terminal = Terminal::new(TestBackend::new(110, 8)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(150, 8)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let lines = crate::ui::grid::tests::buffer_lines(&terminal);
         assert!(
@@ -2339,7 +2357,22 @@ mod tests {
             "pane after a 1-column gap"
         );
         assert!(lines[7].starts_with(" NAV   j/k move"), "{lines:#?}");
-        assert_eq!(app.pane_inner, (4, 37));
+        assert_eq!(app.pane_inner, (4, 77));
+
+        terminal.backend_mut().resize(120, 12);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let lines = crate::ui::grid::tests::buffer_lines(&terminal);
+        assert_eq!(lines[1], "▾ core ────────────────────── 2  ● docs  idle");
+        assert_eq!(
+            lines[2],
+            "› ● docs                    now  docs · HEAD · started just now"
+        );
+        assert_eq!(
+            lines[4],
+            "                                 └ no activity yet"
+        );
+        assert_eq!(lines[5].chars().nth(32), Some('╭'), "pane under the strip");
+        assert_eq!(app.pane_inner, (4, 86));
     }
 
     #[tokio::test]
