@@ -29,7 +29,7 @@ pub struct Ctx {
     pub daemon: Box<dyn Daemon>,
     pub self_path: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
-    pub rules: Vec<crate::scheduler::config::Automation>,
+    pub config_path: Option<PathBuf>,
 }
 
 impl Ctx {

@@ -1,6 +1,7 @@
 use chrono::{DateTime, FixedOffset, Local};
 use serde_json::json;
 
+use super::edit::{apply, write_atomic, Op};
 use super::resolve::resolve;
 use super::tools::{schema, state, str_arg, Args, Ctx, Tool, WORKTREE_ARG};
 use crate::ipc::{AutomationOutcome, AutomationView};
@@ -55,7 +56,159 @@ pub fn tools() -> Vec<Tool> {
             destructive: false,
             call: run_automation,
         },
+        Tool {
+            name: "add_automation",
+            description: "Add an [[automations]] entry to the global karazhan config. The daemon picks it up within 30s.",
+            schema: schema(automation_props(), &["name", "project", "prompt", "at"]),
+            read_only: false,
+            destructive: false,
+            call: add_automation,
+        },
+        Tool {
+            name: "update_automation",
+            description: "Change fields of an automation in the global karazhan config; other fields, comments and the rest of the file stay as they are. Pass null to drop an optional field (days, when, when_timeout_seconds, catch_up_minutes, keep_days, enabled) back to its default. The daemon picks it up within 30s.",
+            schema: schema(automation_props(), &["name"]),
+            read_only: false,
+            destructive: true,
+            call: update_automation,
+        },
+        Tool {
+            name: "remove_automation",
+            description: "Remove an automation (its [[automations]] table, with any comment right above it) from the global karazhan config. Worktrees it started are kept.",
+            schema: schema(
+                json!({ "name": { "type": "string", "description": "Automation name." } }),
+                &["name"],
+            ),
+            read_only: false,
+            destructive: true,
+            call: remove_automation,
+        },
     ]
+}
+
+fn automation_props() -> serde_json::Value {
+    let strings = |d: &str| json!({ "type": ["array", "null"], "items": { "type": "string" }, "description": d });
+    let count = |d: &str| json!({ "type": ["integer", "null"], "minimum": 0, "description": d });
+    json!({
+        "name": { "type": "string", "description": "Unique automation name." },
+        "project": { "type": "string", "description": "Project name (see list_projects)." },
+        "prompt": { "type": "string", "description": "Prompt slug in the project's library (see list_prompts)." },
+        "days": strings("Weekdays such as [\"mon\", \"fri\"]; default every day."),
+        "at": strings("Local times HH:MM, at least one."),
+        "when": { "type": ["string", "null"], "description": "Shell check run in the project root before firing; exit 0 = go. Never shown back." },
+        "when_timeout_seconds": count("Timeout of the `when` check; default 10."),
+        "catch_up_minutes": count("How late a missed time may still fire; default 120."),
+        "keep_days": count("Days a finished worktree it started is kept; default 3."),
+        "enabled": { "type": ["boolean", "null"], "description": "Default true." },
+    })
+}
+
+fn config_rules(ctx: &Ctx) -> Vec<Automation> {
+    ctx.config_path
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| toml::from_str::<crate::config::Config>(&t).ok())
+        .map(|c| crate::scheduler::config::compile(&c.automations))
+        .unwrap_or_default()
+}
+
+fn describe(r: &Automation) -> String {
+    let mut line = format!(
+        " prompt={} schedule={} at {}",
+        r.prompt,
+        days_short(&r.days),
+        times(&r.at)
+    );
+    if r.when.is_some() {
+        line += " gated by a `when` check";
+    }
+    line
+}
+
+fn edit_config(
+    ctx: &mut Ctx,
+    op: Op,
+    project_check: Option<(&str, &str)>,
+) -> Result<String, String> {
+    let path = ctx
+        .config_path
+        .clone()
+        .ok_or("cannot find the global config (neither XDG_CONFIG_HOME nor HOME is set)")?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let (new_text, edited) = apply(&text, op)?;
+    let mut note = String::new();
+    if let Some((project, prompt)) = project_check {
+        match state(ctx) {
+            Err(_) => note = "\n(project and prompt not checked: the daemon is unreachable)".into(),
+            Ok((projects, _)) => {
+                let Some(p) = projects.iter().find(|p| p.name == project) else {
+                    return Err(format!("not saved: unknown project `{project}`"));
+                };
+                let file =
+                    PromptStore::new(p.path.join(".karazhan").join("prompts")).path_for(prompt);
+                if !file.exists() {
+                    return Err(format!(
+                        "not saved: no prompt `{prompt}` in {}",
+                        file.display()
+                    ));
+                }
+            }
+        }
+    }
+    write_atomic(&path, &new_text)?;
+    let what = match edited {
+        Some(a) => format!(
+            "{} [{}] {}{}",
+            a.name,
+            a.project,
+            if a.enabled { "enabled" } else { "disabled" },
+            describe(&a)
+        ),
+        None => "removed".into(),
+    };
+    Ok(format!(
+        "saved {}: {what}\nthe daemon applies it within 30s{note}",
+        path.display()
+    ))
+}
+
+fn name_arg(args: &Args) -> Result<&str, String> {
+    str_arg(args, "name")?
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| "`name` is required".to_string())
+}
+
+fn add_automation(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
+    name_arg(args)?;
+    let project = str_arg(args, "project")?.unwrap_or_default().to_string();
+    let prompt = str_arg(args, "prompt")?.unwrap_or_default().to_string();
+    edit_config(ctx, Op::Add(args), Some((&project, &prompt)))
+}
+
+fn update_automation(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
+    let name = name_arg(args)?.to_string();
+    let rules = config_rules(ctx);
+    let current = rule(&rules, &name);
+    let project = str_arg(args, "project")?
+        .map(str::to_string)
+        .or(current.map(|r| r.project.clone()));
+    let prompt = str_arg(args, "prompt")?
+        .map(str::to_string)
+        .or(current.map(|r| r.prompt.clone()));
+    let check = (args.contains_key("project") || args.contains_key("prompt"))
+        .then_some(())
+        .and(project.as_deref().zip(prompt.as_deref()));
+    edit_config(ctx, Op::Update(&name, args), check)
+}
+
+fn remove_automation(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
+    let name = name_arg(args)?.to_string();
+    edit_config(ctx, Op::Remove(&name), None)
 }
 
 fn list_prompts(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
@@ -151,15 +304,7 @@ fn automations_text(views: &[AutomationView], rules: &[Automation]) -> String {
                 if v.enabled { "enabled" } else { "disabled" }
             );
             if let Some(r) = r {
-                line += &format!(
-                    " prompt={} schedule={} at {}",
-                    r.prompt,
-                    days_short(&r.days),
-                    times(&r.at)
-                );
-                if r.when.is_some() {
-                    line += " gated by a `when` check";
-                }
+                line += &describe(r);
             }
             line += &format!(
                 "\n  next run: {}  last fired: {}",
@@ -182,7 +327,7 @@ fn automations_text(views: &[AutomationView], rules: &[Automation]) -> String {
 
 fn list_automations(ctx: &mut Ctx, _: &Args) -> Result<String, String> {
     let views = ctx.daemon.automations().map_err(|e| e.to_string())?;
-    Ok(automations_text(&views, &ctx.rules))
+    Ok(automations_text(&views, &config_rules(ctx)))
 }
 
 fn outcome_text(
@@ -207,7 +352,8 @@ fn run_automation(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
         .filter(|n| !n.trim().is_empty())
         .ok_or("`name` is required")?;
     let outcome = ctx.daemon.run_automation(name).map_err(|e| e.to_string())?;
-    let when = rule(&ctx.rules, name).and_then(|r| r.when.as_deref());
+    let rules = config_rules(ctx);
+    let when = rule(&rules, name).and_then(|r| r.when.as_deref());
     outcome_text(name, &outcome, when)
 }
 

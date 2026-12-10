@@ -578,7 +578,7 @@ impl App {
 
         let msg = match status {
             Ok(s) if s.success() && config => {
-                "config saved; restart the daemon (Q) to apply it".into()
+                "config saved; the daemon applies it within 30s".into()
             }
             Ok(s) if s.success() => "prompt saved".to_string(),
             Ok(s) => format!("editor exited with status {s}"),
