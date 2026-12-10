@@ -672,7 +672,13 @@ impl App {
 
     fn rows(&self) -> Vec<ListRow> {
         match self.tab.filter() {
-            Some(f) => grid::list_rows(&self.projects, &self.worktrees, f, &self.grid.folded),
+            Some(f) => grid::list_rows(
+                &self.projects,
+                &self.worktrees,
+                f,
+                &self.grid.folded,
+                &self.grid.folded_parents,
+            ),
             None if self.tab == Tab::NeedsYou => needs_you::rows(&needs_you::items(
                 &self.worktrees,
                 &self.attention,
@@ -720,8 +726,21 @@ impl App {
     }
 
     fn toggle_fold(&mut self) {
+        if let Some(ListRow::Worktree(i, tree)) = self.selected_row() {
+            if tree.children > 0 {
+                let path = self.worktrees[i].path.clone();
+                if !self.grid.folded_parents.remove(&path) {
+                    self.grid.folded_parents.insert(path);
+                }
+                self.grid.selected = grid::selectable_rows(&self.rows())
+                    .iter()
+                    .position(|r| r.worktree() == Some(i))
+                    .unwrap_or(0);
+                return;
+            }
+        }
         let project = match self.selected_row() {
-            Some(ListRow::Worktree(i)) => self.worktrees[i].project.clone(),
+            Some(ListRow::Worktree(i, _)) => self.worktrees[i].project.clone(),
             Some(ListRow::Header { project, .. }) => self.projects[project].name.clone(),
             _ => return,
         };
@@ -732,7 +751,7 @@ impl App {
             .iter()
             .position(|r| match *r {
                 ListRow::Header { project: p, .. } => self.projects[p].name == project,
-                ListRow::Worktree(i) => self.worktrees[i].project == project,
+                ListRow::Worktree(i, _) => self.worktrees[i].project == project,
                 _ => false,
             })
             .unwrap_or(0);
@@ -818,6 +837,7 @@ impl App {
                                     project: cnw.project,
                                     prompt_slug: Some(cnw.slug),
                                     prompt_body: Some(cnw.body),
+                                    parent: None,
                                 })
                                 .await;
                             self.set_status("creating worktree…");
@@ -1043,6 +1063,7 @@ impl App {
                             project,
                             prompt_slug,
                             prompt_body,
+                            parent: None,
                         })
                         .await;
                     self.set_status("creating worktree…");
@@ -2731,6 +2752,27 @@ mod tests {
         app.handle_crossterm_event(press(KeyCode::Char('z'))).await;
         assert!(app.grid.folded.is_empty());
         assert_eq!(selected_name(&app), Some("a1"));
+    }
+
+    #[tokio::test]
+    async fn z_on_a_parent_folds_its_children() {
+        let (mut app, _rx) = grid_app();
+        (app.projects, app.worktrees) = crate::ui::grid::tests::lineage();
+        assert_eq!(selected_name(&app), Some("lead"));
+        app.handle_crossterm_event(press(KeyCode::Char('z'))).await;
+        assert!(app.grid.folded_parents.contains(Path::new("/wt/core/lead")));
+        assert!(app.grid.folded.is_empty(), "the project stays open");
+        assert_eq!(selected_name(&app), Some("lead"));
+        app.handle_crossterm_event(press(KeyCode::Char('j'))).await;
+        assert_eq!(selected_name(&app), Some("orphan"), "children are skipped");
+        app.handle_crossterm_event(press(KeyCode::Char('k'))).await;
+        app.handle_crossterm_event(press(KeyCode::Char('z'))).await;
+        assert!(app.grid.folded_parents.is_empty());
+        app.handle_crossterm_event(press(KeyCode::Char('j'))).await;
+        app.handle_crossterm_event(press(KeyCode::Char('j'))).await;
+        assert_eq!(selected_name(&app), Some("grand"));
+        app.handle_crossterm_event(press(KeyCode::Char('z'))).await;
+        assert!(app.grid.folded.contains("core"), "a leaf folds its project");
     }
 
     #[tokio::test]

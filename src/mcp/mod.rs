@@ -163,11 +163,11 @@ mod tests {
             project: &str,
             slug: Option<String>,
             body: String,
+            parent: Option<PathBuf>,
         ) -> Result<WorktreeView> {
-            self.sent
-                .lock()
-                .unwrap()
-                .push(format!("create {project} {slug:?} {body}"));
+            self.sent.lock().unwrap().push(format!(
+                "create {project} {slug:?} {body} parent={parent:?}"
+            ));
             Ok(view("/wt/core/kara-new", project, "Unnamed"))
         }
         fn remove(&mut self, path: &Path) -> Result<String> {
@@ -423,6 +423,58 @@ mod tests {
     }
 
     #[test]
+    fn new_worktree_records_the_caller_as_parent() {
+        let me = "/wt/core/kara-1a2b3c4d-0000-4000-8000-000000000000";
+        let (mut c, sent) = ctx(None);
+        tool(&mut c, "new_worktree", json!({"project":"core","body":"a"}));
+        c.self_path = Some("/wt/core/kara-gone".into());
+        tool(&mut c, "new_worktree", json!({"project":"core","body":"b"}));
+        c.self_path = None;
+        c.cwd = Some(format!("{me}/src").into());
+        tool(&mut c, "new_worktree", json!({"project":"core","body":"c"}));
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [
+                "create core None a parent=None".to_string(),
+                "create core None b parent=None".to_string(),
+                format!("create core None c parent=Some({me:?})"),
+            ],
+            "only a worktree the daemon knows becomes the parent"
+        );
+    }
+
+    #[test]
+    fn list_and_get_show_parent_and_children() {
+        let me = "/wt/core/kara-1a2b3c4d-0000-4000-8000-000000000000";
+        let mut child = view("/wt/core/kara-child", "core", "Child");
+        child.parent = Some(me.into());
+        let fake = Fake {
+            worktrees: vec![view(me, "core", "Fix login"), child],
+            ..Fake::default()
+        };
+        let mut c = Ctx {
+            daemon: Box::new(fake),
+            self_path: None,
+            cwd: None,
+            config_path: None,
+        };
+        let (_, list) = tool(&mut c, "list_worktrees", json!({}));
+        let lines: Vec<&str> = list.lines().collect();
+        assert!(
+            lines[0].contains("Fix login") && lines[0].contains("children=1"),
+            "{list}"
+        );
+        assert_eq!(lines[4], format!("  parent: {me}"), "{list}");
+        let (_, get) = tool(&mut c, "get_worktree", json!({"worktree": me}));
+        assert!(
+            get.contains("children=1") && !get.contains("parent:"),
+            "{get}"
+        );
+        let (_, get) = tool(&mut c, "get_worktree", json!({"worktree": "Child"}));
+        assert!(get.contains(&format!("parent: {me}")), "{get}");
+    }
+
+    #[test]
     fn automation_edits_write_the_config_and_never_echo_when() {
         let dir = tempfile::tempdir().unwrap();
         let prompts = dir.path().join("core/.karazhan/prompts");
@@ -597,7 +649,7 @@ mod tests {
             *sent.lock().unwrap(),
             [
                 format!("rename {me} Fix auth"),
-                "create core None do it".to_string()
+                format!("create core None do it parent=Some({me:?})")
             ]
         );
     }

@@ -112,7 +112,12 @@ fn help_lines(prefix: &str) -> Vec<Line<'static>> {
         kv("k / ↑   ", "move selection up", key, desc),
         kv("g       ", "jump to first worktree", key, desc),
         kv("G       ", "jump to last worktree", key, desc),
-        kv("z       ", "fold / unfold the selected project", key, desc),
+        kv(
+            "z       ",
+            "fold / unfold the project, or a worktree's children",
+            key,
+            desc,
+        ),
         kv(
             "x       ",
             "dismiss a Needs you item until it changes",

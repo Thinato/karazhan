@@ -100,6 +100,7 @@ pub(crate) mod tests {
             session_id: None,
             created_at: now,
             updated_at: now,
+            parent: None,
         }
     }
 

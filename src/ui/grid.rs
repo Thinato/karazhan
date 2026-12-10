@@ -27,6 +27,9 @@ const PR_W: usize = 8;
 const BADGE_W: usize = 4;
 const AGE_W: usize = 4;
 const TREE_NAME_W: usize = 22;
+/// Ancestor guide columns drawn before a nested row's own connector; deeper
+/// rows drop the outermost ones so names stay readable.
+const MAX_GUIDES: u8 = 3;
 
 pub struct ListData<'a> {
     pub projects: &'a [ProjectInfo],
@@ -45,6 +48,8 @@ pub struct GridView {
     pub pending_count: Option<usize>,
     pub scroll: usize,
     pub folded: HashSet<String>,
+    /// Worktrees whose children are hidden (`z` on a parent row).
+    pub folded_parents: HashSet<PathBuf>,
 }
 
 impl GridView {
@@ -54,6 +59,7 @@ impl GridView {
             pending_count: None,
             scroll: 0,
             folded: HashSet::new(),
+            folded_parents: HashSet::new(),
         }
     }
 
@@ -157,7 +163,7 @@ pub enum ListRow {
         folded: bool,
     },
     Empty(&'static str),
-    Worktree(usize),
+    Worktree(usize, Tree),
     Group {
         group: Group,
         count: usize,
@@ -172,16 +178,150 @@ impl ListRow {
     pub fn selectable(&self) -> bool {
         matches!(
             self,
-            ListRow::Worktree(_) | ListRow::NeedsYou { .. } | ListRow::Header { folded: true, .. }
+            ListRow::Worktree(..) | ListRow::NeedsYou { .. } | ListRow::Header { folded: true, .. }
         )
     }
 
     pub fn worktree(&self) -> Option<usize> {
         match *self {
-            ListRow::Worktree(i) | ListRow::NeedsYou { idx: i, .. } => Some(i),
+            ListRow::Worktree(i, _) | ListRow::NeedsYou { idx: i, .. } => Some(i),
             _ => None,
         }
     }
+}
+
+/// Where a worktree row sits in its lineage tree (all zero for flat lists).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Tree {
+    /// 0 for top-level rows, 1 for their children, and so on.
+    pub depth: u8,
+    /// Bit `d - 1` is set when the ancestor at depth `d` has later siblings,
+    /// so its column carries a `│` guide.
+    pub guides: u32,
+    /// The last child of its parent (`└` rather than `├`).
+    pub last: bool,
+    /// Direct children listed under this row.
+    pub children: u16,
+    /// Its children are hidden.
+    pub folded: bool,
+}
+
+impl Tree {
+    fn prefix(&self) -> String {
+        let Some(own) = self.depth.checked_sub(1) else {
+            return String::new();
+        };
+        let mut s: String = (own.saturating_sub(MAX_GUIDES)..own)
+            .map(|d| match self.guides.checked_shr(d.into()) {
+                Some(bits) if bits & 1 == 1 => "│ ",
+                _ => "  ",
+            })
+            .collect();
+        s += if self.last { "└ " } else { "├ " };
+        s
+    }
+
+    /// The prefix for a line continuing this row (its activity line): its
+    /// own connector becomes the guide later siblings still need.
+    fn continuation(&self) -> String {
+        let mut s = self.prefix();
+        if s.ends_with("├ ") {
+            s.replace_range(s.len() - "├ ".len().., "│ ");
+        } else if s.ends_with("└ ") {
+            s.replace_range(s.len() - "└ ".len().., "  ");
+        }
+        s
+    }
+
+    fn count(&self) -> String {
+        match (self.children, self.folded) {
+            (0, _) => String::new(),
+            (n, false) => format!(" {n} ↓"),
+            (n, true) => format!(" {n} ▸"),
+        }
+    }
+}
+
+/// Emits `members` (one project's worktrees, in list order) with each one's
+/// children right after it.  A worktree whose parent is not among `members`
+/// (removed, or in another project) is top level.
+struct Nest<'a> {
+    worktrees: &'a [WorktreeView],
+    children: HashMap<usize, Vec<usize>>,
+    folded: &'a HashSet<PathBuf>,
+    seen: HashSet<usize>,
+    rows: Vec<ListRow>,
+}
+
+impl Nest<'_> {
+    fn walk(&mut self, i: usize, depth: u8, guides: u32, last: bool) {
+        if !self.seen.insert(i) {
+            return;
+        }
+        let kids = self.children.get(&i).cloned().unwrap_or_default();
+        let folded = !kids.is_empty() && self.folded.contains(&self.worktrees[i].path);
+        self.rows.push(ListRow::Worktree(
+            i,
+            Tree {
+                depth,
+                guides,
+                last,
+                children: kids.len().try_into().unwrap_or(u16::MAX),
+                folded,
+            },
+        ));
+        if folded {
+            kids.into_iter().for_each(|k| self.hide(k));
+            return;
+        }
+        let guides = match depth.checked_sub(1) {
+            Some(d) if !last => guides | 1u32.checked_shl(d.into()).unwrap_or(0),
+            _ => guides,
+        };
+        for (n, &k) in kids.iter().enumerate() {
+            self.walk(k, depth.saturating_add(1), guides, n + 1 == kids.len());
+        }
+    }
+
+    fn hide(&mut self, i: usize) {
+        if self.seen.insert(i) {
+            for k in self.children.get(&i).cloned().unwrap_or_default() {
+                self.hide(k);
+            }
+        }
+    }
+}
+
+fn nest(worktrees: &[WorktreeView], members: &[usize], folded: &HashSet<PathBuf>) -> Vec<ListRow> {
+    let parent_of = |i: usize| {
+        let p = worktrees[i].parent.as_ref()?;
+        members
+            .iter()
+            .copied()
+            .find(|&m| m != i && worktrees[m].path == *p)
+    };
+    let mut nest = Nest {
+        worktrees,
+        children: HashMap::new(),
+        folded,
+        seen: HashSet::new(),
+        rows: Vec::new(),
+    };
+    for &i in members {
+        if let Some(p) = parent_of(i) {
+            nest.children.entry(p).or_default().push(i);
+        }
+    }
+    for &i in members {
+        if parent_of(i).is_none() {
+            nest.walk(i, 0, 0, false);
+        }
+    }
+    // A parent cycle has no top-level row; list what is left flat.
+    for &i in members {
+        nest.walk(i, 0, 0, false);
+    }
+    nest.rows
 }
 
 pub fn list_rows(
@@ -189,6 +329,7 @@ pub fn list_rows(
     worktrees: &[WorktreeView],
     filter: Filter,
     folded: &HashSet<String>,
+    folded_parents: &HashSet<PathBuf>,
 ) -> Vec<ListRow> {
     let mut rows = Vec::new();
     for (project, info) in projects.iter().enumerate() {
@@ -213,7 +354,15 @@ pub fn list_rows(
         if members.is_empty() {
             rows.push(ListRow::Empty("(no worktrees)"));
         }
-        rows.extend(members.into_iter().map(ListRow::Worktree));
+        if filter == Filter::All {
+            rows.extend(nest(worktrees, &members, folded_parents));
+        } else {
+            rows.extend(
+                members
+                    .into_iter()
+                    .map(|i| ListRow::Worktree(i, Tree::default())),
+            );
+        }
     }
     rows
 }
@@ -274,6 +423,7 @@ pub fn list_lines(
                     attention: data.attention.contains(&wt.path),
                     spinner_frame: data.spinner_frame,
                     now: data.now,
+                    tree: Tree::default(),
                 };
                 lines.push(if data.compact {
                     row.tree_line(width)
@@ -281,7 +431,7 @@ pub fn list_lines(
                     row.why_line(&needs_you::why(wt, group), group.color(), width)
                 });
             }
-            ListRow::Worktree(idx) => {
+            ListRow::Worktree(idx, tree) => {
                 let wt = &data.worktrees[idx];
                 let row = Row {
                     wt,
@@ -290,6 +440,7 @@ pub fn list_lines(
                     attention: data.attention.contains(&wt.path),
                     spinner_frame: data.spinner_frame,
                     now: data.now,
+                    tree,
                 };
                 if data.compact {
                     lines.push(row.tree_line(width));
@@ -362,6 +513,7 @@ struct Row<'a> {
     attention: bool,
     spinner_frame: usize,
     now: DateTime<Utc>,
+    tree: Tree,
 }
 
 impl Row<'_> {
@@ -399,11 +551,19 @@ impl Row<'_> {
         } else {
             base
         };
+        let prefix = self.tree.prefix();
+        let count = self.tree.count();
+        let fixed = prefix.chars().count() + count.chars().count();
+        let name = truncate(&self.wt.name, name_w.saturating_sub(fixed));
+        let fill = name_w.saturating_sub(fixed + name.chars().count());
         vec![
             marker,
             Span::styled(" ", base),
+            Span::styled(prefix, self.dim()),
             Span::styled(format!("{glyph} "), base.fg(glyph_color)),
-            Span::styled(pad(&self.wt.name, name_w), name_style),
+            Span::styled(name, name_style),
+            Span::styled(count, self.dim()),
+            Span::styled(" ".repeat(fill), base),
         ]
     }
 
@@ -501,7 +661,11 @@ impl Row<'_> {
         let mut lines = vec![Line::from(cut_spans(spans, width))];
 
         if wt.status == WorktreeStatus::Running {
-            let text = format!("     └ {}", wt.activity.as_deref().unwrap_or("working…"));
+            let text = format!(
+                "  {}   └ {}",
+                self.tree.continuation(),
+                wt.activity.as_deref().unwrap_or("working…")
+            );
             lines.push(Line::from(Span::styled(pad(&text, width), dim)));
         }
         lines
@@ -831,6 +995,7 @@ pub(crate) mod tests {
             session_id: None,
             created_at: now,
             updated_at: now,
+            parent: None,
         }
     }
 
@@ -868,7 +1033,13 @@ pub(crate) mod tests {
     }
 
     fn draw(grid: &mut GridView, data: &ListData, size: (u16, u16)) -> Terminal<TestBackend> {
-        let rows = list_rows(data.projects, data.worktrees, data.filter, &HashSet::new());
+        let rows = list_rows(
+            data.projects,
+            data.worktrees,
+            data.filter,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
         draw_rows(grid, data, &rows, size)
     }
 
@@ -1329,7 +1500,13 @@ pub(crate) mod tests {
     #[test]
     fn rows_group_by_project_and_keep_empty_projects_in_the_full_list() {
         let (projects, wts) = sample();
-        let rows = list_rows(&projects, &wts, Filter::All, &HashSet::new());
+        let rows = list_rows(
+            &projects,
+            &wts,
+            Filter::All,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
         let header = |project, count| ListRow::Header {
             project,
             count,
@@ -1339,13 +1516,13 @@ pub(crate) mod tests {
             rows,
             [
                 header(0, 2),
-                ListRow::Worktree(0),
-                ListRow::Worktree(1),
+                ListRow::Worktree(0, Tree::default()),
+                ListRow::Worktree(1, Tree::default()),
                 header(1, 0),
                 ListRow::Empty("(no worktrees)"),
                 header(2, 2),
-                ListRow::Worktree(2),
-                ListRow::Worktree(3),
+                ListRow::Worktree(2, Tree::default()),
+                ListRow::Worktree(3, Tree::default()),
             ]
         );
     }
@@ -1353,23 +1530,48 @@ pub(crate) mod tests {
     #[test]
     fn filtered_rows_keep_only_matching_worktrees_and_their_projects() {
         let (projects, wts) = sample();
-        let running = list_rows(&projects, &wts, Filter::Running, &HashSet::new());
+        let running = list_rows(
+            &projects,
+            &wts,
+            Filter::Running,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
         assert_eq!(
             selectable_rows(&running),
-            [ListRow::Worktree(1), ListRow::Worktree(3)],
+            [
+                ListRow::Worktree(1, Tree::default()),
+                ListRow::Worktree(3, Tree::default())
+            ],
             "selection indexes map back to the right worktrees"
         );
         assert_eq!(running.len(), 4, "alpha and gamma headers only");
-        let failing = list_rows(&projects, &wts, Filter::CiFailing, &HashSet::new());
-        assert_eq!(selectable_rows(&failing), [ListRow::Worktree(2)]);
-        assert!(list_rows(&projects, &[], Filter::Running, &HashSet::new()).is_empty());
+        let failing = list_rows(
+            &projects,
+            &wts,
+            Filter::CiFailing,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        assert_eq!(
+            selectable_rows(&failing),
+            [ListRow::Worktree(2, Tree::default())]
+        );
+        assert!(list_rows(
+            &projects,
+            &[],
+            Filter::Running,
+            &HashSet::new(),
+            &HashSet::new()
+        )
+        .is_empty());
     }
 
     #[test]
     fn folded_project_is_one_selectable_header_with_its_count() {
         let (projects, wts) = sample();
         let folded = HashSet::from(["alpha".to_string()]);
-        let rows = list_rows(&projects, &wts, Filter::All, &folded);
+        let rows = list_rows(&projects, &wts, Filter::All, &folded, &HashSet::new());
         assert_eq!(
             selectable_rows(&rows),
             [
@@ -1378,8 +1580,8 @@ pub(crate) mod tests {
                     count: 2,
                     folded: true
                 },
-                ListRow::Worktree(2),
-                ListRow::Worktree(3),
+                ListRow::Worktree(2, Tree::default()),
+                ListRow::Worktree(3, Tree::default()),
             ]
         );
         let data = ListData {
@@ -1417,5 +1619,184 @@ pub(crate) mod tests {
             filter: Filter::Running,
         };
         assert_eq!(rows_text(&data, &[], 0)[0], " No running worktrees.");
+    }
+
+    pub(crate) fn lineage() -> (Vec<ProjectInfo>, Vec<WorktreeView>) {
+        let child = |p: &str, n: &str, parent: &str| WorktreeView {
+            parent: Some(PathBuf::from(format!("/wt/core/{parent}"))),
+            ..wv(p, n)
+        };
+        (
+            projs(&["core", "web"]),
+            vec![
+                wv("core", "lead"),
+                child("core", "orphan", "gone"),
+                child("core", "child1", "lead"),
+                child("core", "grand", "child1"),
+                child("core", "child2", "lead"),
+                child("web", "elsewhere", "lead"),
+            ],
+        )
+    }
+
+    #[test]
+    fn children_follow_their_parent_and_orphans_stay_top_level() {
+        let (projects, wts) = lineage();
+        let rows = list_rows(
+            &projects,
+            &wts,
+            Filter::All,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        let t = |depth, guides, last, children| Tree {
+            depth,
+            guides,
+            last,
+            children,
+            folded: false,
+        };
+        let header = |project, count| ListRow::Header {
+            project,
+            count,
+            folded: false,
+        };
+        assert_eq!(
+            rows,
+            [
+                header(0, 5),
+                ListRow::Worktree(0, t(0, 0, false, 2)),
+                ListRow::Worktree(2, t(1, 0, false, 1)),
+                ListRow::Worktree(3, t(2, 1, true, 0)),
+                ListRow::Worktree(4, t(1, 0, true, 0)),
+                ListRow::Worktree(1, t(0, 0, false, 0)),
+                header(1, 1),
+                ListRow::Worktree(5, t(0, 0, false, 0)),
+            ],
+            "a parent in another project does not pull the row over"
+        );
+
+        let folded = HashSet::from([PathBuf::from("/wt/core/lead")]);
+        let rows = list_rows(&projects, &wts, Filter::All, &HashSet::new(), &folded);
+        assert_eq!(
+            selectable_rows(&rows),
+            [
+                ListRow::Worktree(
+                    0,
+                    Tree {
+                        folded: true,
+                        ..t(0, 0, false, 2)
+                    }
+                ),
+                ListRow::Worktree(1, Tree::default()),
+                ListRow::Worktree(5, Tree::default()),
+            ],
+            "folded descendants are hidden, not moved to the top level"
+        );
+
+        let mut running = wts.clone();
+        running[3].status = WorktreeStatus::Running;
+        let rows = list_rows(
+            &projects,
+            &running,
+            Filter::Running,
+            &HashSet::new(),
+            &folded,
+        );
+        assert_eq!(
+            selectable_rows(&rows),
+            [ListRow::Worktree(3, Tree::default())],
+            "filtered tabs stay flat and ignore folds"
+        );
+    }
+
+    #[test]
+    fn a_parent_cycle_still_lists_every_worktree() {
+        let mut a = wv("core", "a");
+        a.parent = Some(PathBuf::from("/wt/core/b"));
+        let mut b = wv("core", "b");
+        b.parent = Some(PathBuf::from("/wt/core/a"));
+        let rows = list_rows(
+            &projs(&["core"]),
+            &[a, b],
+            Filter::All,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        let mut listed: Vec<usize> = rows.iter().filter_map(ListRow::worktree).collect();
+        listed.sort();
+        assert_eq!(listed, [0, 1]);
+    }
+
+    #[test]
+    fn deep_rows_cap_their_guides() {
+        let deep = Tree {
+            depth: 6,
+            guides: 0b11100,
+            last: true,
+            children: 0,
+            folded: false,
+        };
+        assert_eq!(deep.prefix(), "│ │ │ └ ");
+        let mid = Tree {
+            depth: 3,
+            guides: 0b10,
+            ..deep
+        };
+        assert_eq!(mid.prefix(), "  │ └ ");
+        assert_eq!(Tree::default().prefix(), "");
+        let not_last = Tree {
+            depth: 2,
+            guides: 1,
+            last: false,
+            ..deep
+        };
+        assert_eq!(not_last.continuation(), "│ │ ");
+        assert_eq!(mid.continuation(), "  │   ");
+        assert_eq!(Tree::default().continuation(), "");
+    }
+
+    #[test]
+    fn nested_rows_render_connectors_and_child_counts() {
+        let (projects, wts) = lineage();
+        let mut folded = HashSet::new();
+        for compact in [true, false] {
+            let data = ListData {
+                projects: &projects,
+                worktrees: &wts,
+                repos: &HashMap::new(),
+                attention: &HashSet::new(),
+                spinner_frame: 0,
+                now: wts[0].updated_at,
+                compact,
+                filter: Filter::All,
+            };
+            let rows = list_rows(&projects, &wts, Filter::All, &HashSet::new(), &folded);
+            let lines = rows_text(&data, &rows, 1);
+            let names: Vec<&str> = lines[1..6]
+                .iter()
+                .map(|l| l.get(..26).unwrap_or(l).trim_end())
+                .collect();
+            assert_eq!(
+                names,
+                [
+                    "  ● lead 2 ↓",
+                    "› ├ ● child1 1 ↓",
+                    "  │ └ ● grand",
+                    "  └ ● child2",
+                    "  ● orphan",
+                ],
+                "compact={compact}: {lines:?}"
+            );
+            for line in &lines[..7] {
+                assert!(line.chars().count() <= 40, "{line}");
+            }
+            folded.insert(PathBuf::from("/wt/core/lead"));
+            let rows = list_rows(&projects, &wts, Filter::All, &HashSet::new(), &folded);
+            let lines = rows_text(&data, &rows, 0);
+            assert!(lines[1].starts_with("› ● lead 2 ▸"), "{lines:?}");
+            assert!(lines[2].starts_with("  ● orphan"), "{lines:?}");
+            folded.clear();
+        }
     }
 }

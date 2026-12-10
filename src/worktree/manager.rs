@@ -98,6 +98,7 @@ impl WorktreeManager {
             updated_at: now,
             session_id: None,
             automation: None,
+            parent: None,
         };
 
         // Persist to state.
@@ -159,6 +160,7 @@ impl WorktreeManager {
             updated_at: now,
             session_id: None,
             automation: None,
+            parent: None,
         };
 
         // Persist to state.
@@ -217,6 +219,7 @@ impl WorktreeManager {
                 wt.unresolved_comments = persisted.unresolved_comments;
                 wt.session_id = persisted.session_id.clone();
                 wt.automation = persisted.automation.clone();
+                wt.parent = persisted.parent.clone();
                 wt.created_at = persisted.created_at;
                 wt.updated_at = persisted.updated_at;
             }
