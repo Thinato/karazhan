@@ -72,7 +72,7 @@ pub fn mcp_config(exe: &Path, worktree: &Path) -> serde_json::Value {
 pub fn write_mcp_config(dir: &Path, exe: &Path, worktree: &Path) -> std::io::Result<PathBuf> {
     let file = mcp_config_path(dir, worktree);
     let content = mcp_config(exe, worktree).to_string();
-    // Only on change: a claude starting in this worktree may be reading it.
+    // DISCLAIMER: only on change, a claude starting in this worktree may be reading it.
     if std::fs::read(&file).ok().as_deref() != Some(content.as_bytes()) {
         std::fs::create_dir_all(dir.join("mcp"))?;
         std::fs::write(&file, content)?;
