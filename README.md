@@ -496,7 +496,10 @@ sessions. Its log is `mcp.log` next to the daemon socket.
 A `worktree` argument is a full path, a folder name, a short id (the first 8
 characters of the folder's uuid), an exact name, or `self`. `self` is the
 worktree in `KARAZHAN_WORKTREE`, which karazhan sets in the terminals it
-starts; `get_worktree` and `rename_worktree` default to it. A name or id that
+starts; without it, the known worktree that holds the directory the server was
+started in (Claude starts it in the session's directory), so a user-scope
+`karazhan` server knows its worktree too. `get_worktree` and `rename_worktree`
+default to it. A name or id that
 matches several worktrees is an error that lists them.
 
 ### State & logs

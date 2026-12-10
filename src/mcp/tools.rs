@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 
-use super::resolve::{folder, resolve};
+use super::resolve::{folder, resolve, NOT_INSIDE};
 use crate::ipc::{AutomationOutcome, AutomationView, ProjectInfo, WorktreeView};
 use crate::worktree::model::PrStatus;
 use crate::worktree::WorktreeStatus;
@@ -28,7 +28,25 @@ pub trait Daemon {
 pub struct Ctx {
     pub daemon: Box<dyn Daemon>,
     pub self_path: Option<PathBuf>,
+    pub cwd: Option<PathBuf>,
     pub rules: Vec<crate::scheduler::config::Automation>,
+}
+
+impl Ctx {
+    /// DISCLAIMER: falls back to the worktree holding the server's cwd because
+    /// a karazhan session can see two `karazhan` servers (its `--mcp-config`
+    /// one and a user-scope one with no `KARAZHAN_WORKTREE`); either may win.
+    pub(super) fn me(&self, worktrees: &[WorktreeView]) -> Option<PathBuf> {
+        if let Some(p) = &self.self_path {
+            return Some(p.clone());
+        }
+        let cwd = self.cwd.as_deref()?;
+        worktrees
+            .iter()
+            .filter(|v| cwd.starts_with(&v.path))
+            .max_by_key(|v| v.path.components().count())
+            .map(|v| v.path.clone())
+    }
 }
 
 pub(super) type Args = Map<String, Value>;
@@ -265,16 +283,17 @@ fn list_worktrees(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
 fn get_worktree(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
     let query = str_arg(args, "worktree")?.unwrap_or("self");
     let (_, worktrees) = state(ctx)?;
-    let v = resolve(query, &worktrees, ctx.self_path.as_deref())?;
+    let me = ctx.me(&worktrees);
+    let v = resolve(query, &worktrees, me.as_deref())?;
     Ok(detail(v, Utc::now()))
 }
 
 fn whoami(ctx: &mut Ctx, _: &Args) -> Result<String, String> {
-    if ctx.self_path.is_none() {
-        return Ok("not running inside karazhan (KARAZHAN_WORKTREE is not set)".into());
-    }
     let (_, worktrees) = state(ctx)?;
-    let v = resolve("self", &worktrees, ctx.self_path.as_deref())?;
+    let Some(me) = ctx.me(&worktrees) else {
+        return Ok(NOT_INSIDE.into());
+    };
+    let v = resolve("self", &worktrees, Some(&me))?;
     Ok(detail(v, Utc::now()))
 }
 
@@ -285,7 +304,8 @@ fn rename_worktree(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
         .ok_or("`name` is required")?;
     let query = str_arg(args, "worktree")?.unwrap_or("self");
     let (_, worktrees) = state(ctx)?;
-    let v = resolve(query, &worktrees, ctx.self_path.as_deref())?;
+    let me = ctx.me(&worktrees);
+    let v = resolve(query, &worktrees, me.as_deref())?;
     ctx.daemon
         .rename(&v.path, name)
         .map_err(|e| e.to_string())?;
@@ -364,9 +384,10 @@ pub fn remove_refusal(
 fn remove_worktree(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
     let query = str_arg(args, "worktree")?.ok_or("`worktree` is required")?;
     let (projects, worktrees) = state(ctx)?;
-    let v = resolve(query, &worktrees, ctx.self_path.as_deref())?;
+    let me = ctx.me(&worktrees);
+    let v = resolve(query, &worktrees, me.as_deref())?;
     let sessions = ctx.daemon.sessions().map_err(|e| e.to_string())?;
-    if let Some(why) = remove_refusal(v, &projects, ctx.self_path.as_deref(), &sessions) {
+    if let Some(why) = remove_refusal(v, &projects, me.as_deref(), &sessions) {
         return Err(format!("refusing to remove {}: {why}", v.path.display()));
     }
     let path = v.path.clone();

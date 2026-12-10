@@ -87,8 +87,9 @@ fn send_prompt(ctx: &mut Ctx, args: &Args) -> Result<String, String> {
         .filter(|p| !p.trim().is_empty())
         .ok_or("`prompt` is required")?;
     let (_, worktrees) = state(ctx)?;
-    let v = resolve(query, &worktrees, ctx.self_path.as_deref())?;
-    if ctx.self_path.as_deref() == Some(v.path.as_path()) {
+    let me = ctx.me(&worktrees);
+    let v = resolve(query, &worktrees, me.as_deref())?;
+    if me.as_deref() == Some(v.path.as_path()) {
         return Err("that is this session's own worktree; just do the work here".into());
     }
     match v.status {

@@ -19,10 +19,12 @@ pub fn run() -> Result<()> {
     let self_path = std::env::var_os("KARAZHAN_WORKTREE")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from);
-    tracing::info!(self_path = ?self_path, "mcp: starting");
+    let cwd = std::env::current_dir().and_then(|d| d.canonicalize()).ok();
+    tracing::info!(self_path = ?self_path, cwd = ?cwd, "mcp: starting");
     let mut ctx = Ctx {
         daemon: Box::new(socket::Socket::new(crate::ipc::resolve_socket_path())?),
         self_path,
+        cwd,
         rules: crate::scheduler::config::compile(&crate::config::Config::load().automations),
     };
     serve(std::io::stdin().lock(), std::io::stdout().lock(), &mut ctx)
@@ -218,6 +220,7 @@ mod tests {
         let ctx = Ctx {
             daemon: Box::new(fake),
             self_path: self_path.map(PathBuf::from),
+            cwd: None,
             rules: Vec::new(),
         };
         (ctx, sent)
@@ -363,6 +366,7 @@ mod tests {
         let mut c2 = Ctx {
             daemon: Box::new(fake),
             self_path: None,
+            cwd: None,
             rules: Vec::new(),
         };
         let (err, text) = tool(
@@ -379,6 +383,42 @@ mod tests {
         assert!(!err);
         assert!(sent.lock().unwrap().is_empty());
         assert_eq!(*sent2.lock().unwrap(), ["prompt /wt/core/free hi"]);
+    }
+
+    #[test]
+    fn self_falls_back_to_the_worktree_holding_the_cwd() {
+        let fake = Fake {
+            worktrees: vec![
+                view("/repo/core", "core", "Root"),
+                view("/repo/core/.wt/nested", "core", "Nested"),
+                view("/wt/core/kara-x", "core", "Linked"),
+            ],
+            ..Fake::default()
+        };
+        let mut c = Ctx {
+            daemon: Box::new(fake),
+            self_path: None,
+            cwd: Some("/repo/core/.wt/nested/src".into()),
+            rules: Vec::new(),
+        };
+        let (_, text) = tool(&mut c, "whoami", json!({}));
+        assert!(text.contains("Nested"), "{text}");
+        let (err, text) = tool(
+            &mut c,
+            "send_prompt",
+            json!({"worktree":"Nested","prompt":"hi"}),
+        );
+        assert!(err && text.contains("own worktree"), "{text}");
+
+        c.cwd = Some("/repo/core".into());
+        assert!(tool(&mut c, "whoami", json!({})).1.contains("Root"));
+        c.cwd = Some("/repo/core-other".into());
+        assert_eq!(tool(&mut c, "whoami", json!({})).1, resolve::NOT_INSIDE);
+        c.self_path = Some("/wt/core/kara-x".into());
+        assert!(
+            tool(&mut c, "whoami", json!({})).1.contains("Linked"),
+            "env wins"
+        );
     }
 
     #[test]
@@ -407,6 +447,7 @@ mod tests {
         let mut c = Ctx {
             daemon: Box::new(fake),
             self_path: None,
+            cwd: None,
             rules: Vec::new(),
         };
         let (err, text) = tool(&mut c, "list_prompts", json!({}));
