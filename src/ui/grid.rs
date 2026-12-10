@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::ipc::{AutomationView, ProjectInfo, WorktreeView};
+use crate::ui::needs_you::{self, Group};
 use crate::ui::spinner_glyph;
 use crate::worktree::{PrStatus, WorktreeStatus};
 
@@ -155,16 +156,31 @@ pub enum ListRow {
         count: usize,
         folded: bool,
     },
-    Empty,
+    Empty(&'static str),
     Worktree(usize),
+    Group {
+        group: Group,
+        count: usize,
+    },
+    NeedsYou {
+        idx: usize,
+        group: Group,
+    },
 }
 
 impl ListRow {
     pub fn selectable(&self) -> bool {
         matches!(
             self,
-            ListRow::Worktree(_) | ListRow::Header { folded: true, .. }
+            ListRow::Worktree(_) | ListRow::NeedsYou { .. } | ListRow::Header { folded: true, .. }
         )
+    }
+
+    pub fn worktree(&self) -> Option<usize> {
+        match *self {
+            ListRow::Worktree(i) | ListRow::NeedsYou { idx: i, .. } => Some(i),
+            _ => None,
+        }
     }
 }
 
@@ -195,7 +211,7 @@ pub fn list_rows(
             continue;
         }
         if members.is_empty() {
-            rows.push(ListRow::Empty);
+            rows.push(ListRow::Empty("(no worktrees)"));
         }
         rows.extend(members.into_iter().map(ListRow::Worktree));
     }
@@ -241,10 +257,30 @@ pub fn list_lines(
                     width,
                 ));
             }
-            ListRow::Empty => lines.push(Line::styled(
-                "   (no worktrees)",
+            ListRow::Empty(text) => lines.push(Line::styled(
+                format!("   {text}"),
                 Style::default().fg(Color::DarkGray),
             )),
+            ListRow::Group { group, count } => {
+                header = start;
+                lines.push(header_line(group.label(), None, count, false, false, width));
+            }
+            ListRow::NeedsYou { idx, group } => {
+                let wt = &data.worktrees[idx];
+                let row = Row {
+                    wt,
+                    is_root: data.projects.iter().any(|p| p.path == wt.path),
+                    selected: is_selected,
+                    attention: data.attention.contains(&wt.path),
+                    spinner_frame: data.spinner_frame,
+                    now: data.now,
+                };
+                lines.push(if data.compact {
+                    row.tree_line(width)
+                } else {
+                    row.why_line(&needs_you::why(wt, group), group.color(), width)
+                });
+            }
             ListRow::Worktree(idx) => {
                 let wt = &data.worktrees[idx];
                 let row = Row {
@@ -263,7 +299,8 @@ pub fn list_lines(
             }
         }
         if is_selected {
-            let first_in_group = i > 0 && matches!(rows[i - 1], ListRow::Header { .. });
+            let first_in_group =
+                i > 0 && matches!(rows[i - 1], ListRow::Header { .. } | ListRow::Group { .. });
             let start = if first_in_group { header } else { start };
             selected_lines = (start, lines.len() - 1);
         }
@@ -396,6 +433,26 @@ impl Row<'_> {
         Line::from(cut_spans(spans, width))
     }
 
+    fn why_line(&self, why: &str, color: Color, width: usize) -> Line<'static> {
+        let base = self.base();
+        let mut spans = self.lead(NAME_W);
+        spans.push(Span::styled(format!(" {why}"), base.fg(color)));
+        let mut spans = cut_spans(spans, width.saturating_sub(AGE_W + 1));
+        let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+        spans.push(Span::styled(
+            " ".repeat(width.saturating_sub(used + AGE_W)),
+            base,
+        ));
+        spans.push(Span::styled(
+            format!(
+                "{:>AGE_W$}",
+                format_age((self.now - self.wt.updated_at).num_seconds())
+            ),
+            self.dim(),
+        ));
+        Line::from(cut_spans(spans, width))
+    }
+
     fn lines(&self, width: usize) -> Vec<Line<'static>> {
         let wt = self.wt;
         let base = self.base();
@@ -466,7 +523,7 @@ fn row_glyph(wt: &WorktreeView, spinner_frame: usize) -> (char, Color) {
 /// DISCLAIMER: `WorktreeView` carries no automation marker (adding one is a
 /// protocol bump), so the list reads the `auto-` folder prefix the scheduler
 /// gives new automation worktrees; older bare-uuid ones show as plain idle.
-fn is_automation(path: &Path) -> bool {
+pub(crate) fn is_automation(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|n| n.to_string_lossy().starts_with("auto-"))
 }
@@ -1285,7 +1342,7 @@ pub(crate) mod tests {
                 ListRow::Worktree(0),
                 ListRow::Worktree(1),
                 header(1, 0),
-                ListRow::Empty,
+                ListRow::Empty("(no worktrees)"),
                 header(2, 2),
                 ListRow::Worktree(2),
                 ListRow::Worktree(3),
