@@ -12,6 +12,7 @@ use crate::ipc::{
     self, AutomationOutcome, AutomationView, ClientMsg, HandshakeReq, HandshakeResp, ProjectInfo,
     SupervisorMsg, WorktreeView, PROTOCOL_VERSION,
 };
+use crate::scheduler::trigger::Trigger;
 use crate::worktree::WorktreeStatus;
 
 #[derive(Debug, thiserror::Error)]
@@ -243,10 +244,12 @@ impl Daemon for Socket {
         list.ok_or_else(|| anyhow!("the daemon did not list its automations within 10s"))
     }
 
-    fn run_automation(&mut self, name: &str) -> Result<AutomationOutcome> {
+    fn run_automation(&mut self, name: &str, trigger: Trigger) -> Result<AutomationOutcome> {
         let outcome = self.request(
             ClientMsg::RunAutomation {
                 name: name.to_string(),
+                input: trigger.input,
+                key: trigger.key,
             },
             Duration::from_secs(300),
             |_, m| match m {

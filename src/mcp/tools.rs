@@ -23,7 +23,11 @@ pub trait Daemon {
     fn sessions(&mut self) -> anyhow::Result<HashMap<PathBuf, Vec<u8>>>;
     fn send_prompt(&mut self, path: &Path, prompt: &str) -> anyhow::Result<String>;
     fn automations(&mut self) -> anyhow::Result<Vec<AutomationView>>;
-    fn run_automation(&mut self, name: &str) -> anyhow::Result<AutomationOutcome>;
+    fn run_automation(
+        &mut self,
+        name: &str,
+        trigger: crate::scheduler::trigger::Trigger,
+    ) -> anyhow::Result<AutomationOutcome>;
 }
 
 pub struct Ctx {

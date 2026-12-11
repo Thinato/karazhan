@@ -21,11 +21,12 @@ const FIELDS: &[(&str, Kind, bool)] = &[
     ("project", Kind::Str, true),
     ("prompt", Kind::Str, true),
     ("days", Kind::StrList, false),
-    ("at", Kind::StrList, true),
+    ("at", Kind::StrList, false),
     ("when", Kind::Str, false),
     ("when_timeout_seconds", Kind::Count, false),
     ("catch_up_minutes", Kind::Count, false),
     ("keep_days", Kind::Count, false),
+    ("key_hours", Kind::Count, false),
     ("enabled", Kind::Bool, false),
 ];
 
@@ -297,8 +298,10 @@ at = ["16:00"]
                 "already exists",
             ),
             (
-                Op::Add(&args(json!({"name": "x", "project": "p", "prompt": "x"}))),
-                "`at` is required",
+                Op::Add(&args(
+                    json!({"name": "x", "project": "p", "prompt": "x", "days": ["mon"]}),
+                )),
+                "has `days` but no `at` time",
             ),
             (
                 Op::Add(&args(
@@ -335,6 +338,15 @@ at = ["16:00"]
             assert!(err.contains(want), "{err} (want {want})");
             assert!(!err.contains("db.internal"), "{err}");
         }
+        let (_, added) = apply(
+            CONFIG,
+            Op::Add(&args(json!({"name": "x", "project": "p", "prompt": "x"}))),
+        )
+        .unwrap();
+        assert!(
+            added.unwrap().on_trigger(),
+            "no days and no at is trigger-only"
+        );
         let err = apply("x = [\nwhen = \"nc secret.host\"", Op::Remove("a")).unwrap_err();
         assert!(!err.contains("secret.host"), "{err}");
         let inline = "automations = [{ name = \"a\" }]\n";
