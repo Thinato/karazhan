@@ -343,7 +343,7 @@ async fn start(
         tracing::info!(automation = %a.name, "automations: follow-up in its keyed worktree");
         remember(path, a, key, &worktree, now);
         let prompt = trigger::follow_up(body, trigger.input.as_deref());
-        daemon::send_follow_up(shared, worktree, prompt).await;
+        daemon::send_follow_up(shared, worktree, prompt, a.agent.clone()).await;
         return Ok(started);
     }
     let prompt = trigger::prompt(body, trigger.input.as_deref());

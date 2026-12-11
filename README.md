@@ -467,10 +467,14 @@ agent:
   `keep_days` apply.
 
 Each worktree keeps the settings it was started with in its project's
-`state.toml`, and every later launch there uses them: follow-ups by key, `R`,
-prompts sent from the TUI or MCP, auto-continue after a merge, and an
-interactive claude in its terminal. Editing or removing the automation, or
-restarting the daemon, doesn't change them for worktrees that already exist.
+`state.toml`, and every later launch there uses them: `R`, prompts sent from
+the TUI or MCP, auto-continue after a merge, and an interactive claude in its
+terminal. Runs the automation itself starts, follow-ups by key and runs from
+the wait list included, take the settings from the current config when it has
+any, so a lost `state.toml` entry can't unlock them; when the config has none
+they fall back to the worktree's copy. A launch fails closed: when the state
+file can't be read, or the agent backend can't apply the settings (for example
+the built-in mock), nothing starts and the worktree shows an error.
 
 #### Wait list
 

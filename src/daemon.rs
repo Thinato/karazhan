@@ -396,7 +396,11 @@ impl Shared {
     }
 
     /// Resolve the owning project's agent backend for a worktree `path`.
-    async fn backend_for(&self, path: &Path) -> Option<Arc<dyn AgentBackend>> {
+    async fn backend_for(
+        &self,
+        path: &Path,
+        explicit: Option<&AgentSettings>,
+    ) -> Result<Arc<dyn AgentBackend>, String> {
         let name = {
             let reg = self.registry.lock().await;
             reg.project_of.get(path).cloned()
@@ -410,30 +414,46 @@ impl Shared {
                 .filter(|p| path.starts_with(&p.root))
                 .max_by_key(|p| p.root.as_os_str().len())
         };
-        let backend = Arc::clone(&runtime?.backend);
+        let backend = Arc::clone(
+            &runtime
+                .ok_or_else(|| "no owning project for this worktree".to_string())?
+                .backend,
+        );
         drop(projects);
-        Some(match self.agent_settings_for(path).await {
-            Some(settings) => backend.with_settings(&settings).unwrap_or(backend),
-            None => backend,
-        })
+        let settings = match explicit {
+            Some(s) => Some(s.clone()),
+            None => self.agent_settings_for(path).await?,
+        };
+        match settings {
+            None => Ok(backend),
+            Some(s) => backend.with_settings(&s).ok_or_else(|| {
+                "agent not started: its backend cannot apply this automation's agent settings"
+                    .to_string()
+            }),
+        }
     }
 
-    async fn agent_settings_for(&self, path: &Path) -> Option<AgentSettings> {
-        self.persisted(path, |w| w.agent.clone()).await
-    }
-
-    async fn persisted<T>(
-        &self,
-        path: &Path,
-        field: impl Fn(&crate::worktree::Worktree) -> Option<T>,
-    ) -> Option<T> {
-        let root = self.project_root_for(path).await?;
-        let st = state::load(&root).ok()?;
+    /// DISCLAIMER: a state file that cannot be read is an error, never "no
+    /// settings", which would launch a locked-down worktree with the project's
+    /// defaults.
+    async fn agent_settings_for(&self, path: &Path) -> Result<Option<AgentSettings>, String> {
+        let Some(root) = self.project_root_for(path).await else {
+            return Ok(None);
+        };
+        let st = state::load(&root)
+            .map_err(|e| format!("agent not started: cannot read its agent settings: {e:#}"))?;
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        st.worktrees
-            .iter()
+        Ok(st
+            .worktrees
+            .into_iter()
             .find(|w| w.path == path || w.path == canonical)
-            .and_then(field)
+            .and_then(|w| w.agent))
+    }
+
+    async fn refuse(&self, path: &Path, why: String) {
+        self.error(Some(path.to_path_buf()), why.clone());
+        self.set_status(path, WorktreeStatus::Error, Some(why), None)
+            .await;
     }
 
     /// Persist a worktree status change to the OWNING project's `state.toml`.
@@ -558,7 +578,13 @@ impl Shared {
 
     /// Read the last persisted agent `session_id` for a worktree (for `--resume`).
     async fn session_id_for(&self, path: &Path) -> Option<String> {
-        self.persisted(path, |w| w.session_id.clone()).await
+        let root = self.project_root_for(path).await?;
+        let st = state::load(&root).ok()?;
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        st.worktrees
+            .iter()
+            .find(|w| w.path == path || w.path == canonical)
+            .and_then(|w| w.session_id.clone())
     }
 
     /// Update a worktree's `pr_status` (+ optional `pr_number` + optional `pr_url`)
@@ -1130,6 +1156,7 @@ async fn handle_watch_event(shared: &Arc<Shared>, event: AppEvent) {
                         Arc::clone(shared),
                         worktree_path,
                         shared.config.auto_continue_prompt.clone(),
+                        None,
                     );
                 }
             }
@@ -1309,7 +1336,7 @@ async fn handle_client_msg(shared: &Arc<Shared>, msg: ClientMsg) {
             worktree_path,
             prompt,
         } => {
-            run_prompt(Arc::clone(shared), worktree_path, prompt).await;
+            run_prompt(Arc::clone(shared), worktree_path, prompt, None).await;
         }
         ClientMsg::RunBuiltin {
             worktree_path,
@@ -1369,6 +1396,7 @@ async fn handle_client_msg(shared: &Arc<Shared>, msg: ClientMsg) {
                 Arc::clone(shared),
                 worktree_path,
                 shared.config.resume_prompt.clone(),
+                None,
             );
         }
         ClientMsg::Shutdown => {
@@ -1388,10 +1416,19 @@ async fn handle_client_msg(shared: &Arc<Shared>, msg: ClientMsg) {
 
 /// `RunPrompt` — set Running, then spawn a task that drives the agent session,
 /// mirroring `App::run_agent` but writing to the registry + broadcast.
-async fn run_prompt(shared: Arc<Shared>, worktree_path: PathBuf, prompt: String) {
+async fn run_prompt(
+    shared: Arc<Shared>,
+    worktree_path: PathBuf,
+    prompt: String,
+    settings: Option<AgentSettings>,
+) {
     if paste_into_claude(&shared, &worktree_path, &prompt).await {
         return;
     }
+    let backend = match shared.backend_for(&worktree_path, settings.as_ref()).await {
+        Ok(backend) => backend,
+        Err(why) => return shared.refuse(&worktree_path, why).await,
+    };
     // Clear any stale summary and mark Running.
     {
         let mut reg = shared.registry.lock().await;
@@ -1401,13 +1438,6 @@ async fn run_prompt(shared: Arc<Shared>, worktree_path: PathBuf, prompt: String)
         .set_status(&worktree_path, WorktreeStatus::Running, None, None)
         .await;
 
-    let Some(backend) = shared.backend_for(&worktree_path).await else {
-        shared.error(
-            Some(worktree_path.clone()),
-            "no owning project for this worktree".to_string(),
-        );
-        return;
-    };
     let task_shared = Arc::clone(&shared);
     let path = worktree_path.clone();
 
@@ -1485,7 +1515,12 @@ pub(crate) async fn running_runs(shared: &Shared, project: &str, automation: &st
         .count()
 }
 
-pub(crate) async fn send_follow_up(shared: &Arc<Shared>, path: PathBuf, prompt: String) {
+pub(crate) async fn send_follow_up(
+    shared: &Arc<Shared>,
+    path: PathBuf,
+    prompt: String,
+    settings: Option<AgentSettings>,
+) {
     shared
         .set_status(
             &path,
@@ -1494,24 +1529,26 @@ pub(crate) async fn send_follow_up(shared: &Arc<Shared>, path: PathBuf, prompt: 
             None,
         )
         .await;
-    run_continue_session(Arc::clone(shared), path, prompt);
+    run_continue_session(Arc::clone(shared), path, prompt, settings);
 }
 
 /// Continue the most recent session (auto-continue on merge) — mirrors
 /// `App::run_agent_continue`.
-fn run_continue_session(shared: Arc<Shared>, worktree_path: PathBuf, prompt: String) {
+fn run_continue_session(
+    shared: Arc<Shared>,
+    worktree_path: PathBuf,
+    prompt: String,
+    settings: Option<AgentSettings>,
+) {
     let path = worktree_path.clone();
 
     tokio::spawn(async move {
         if paste_into_claude(&shared, &path, &prompt).await {
             return;
         }
-        let Some(backend) = shared.backend_for(&path).await else {
-            tracing::warn!(
-                worktree = %path.display(),
-                "daemon: no owning project backend for continue session"
-            );
-            return;
+        let backend = match shared.backend_for(&path, settings.as_ref()).await {
+            Ok(backend) => backend,
+            Err(why) => return shared.refuse(&path, why).await,
         };
         // Mark Running + clear summary.
         {
@@ -1829,7 +1866,7 @@ fn run_builtin(shared: Arc<Shared>, worktree_path: PathBuf, kind: BuiltinKind) {
         };
 
         match result {
-            Ok(prompt) => run_prompt(Arc::clone(&shared), worktree_path, prompt).await,
+            Ok(prompt) => run_prompt(Arc::clone(&shared), worktree_path, prompt, None).await,
             Err(e) => {
                 shared.error(Some(worktree_path), format!("gh command error: {e}"));
             }
@@ -2080,7 +2117,7 @@ pub(crate) async fn new_worktree(
         }
 
         match prompt_body {
-            Some(body) => run_prompt(task_shared, canonical, body).await,
+            Some(body) => run_prompt(task_shared, canonical, body, settings).await,
             None => {
                 // No prompt → leave the worktree Idle once setup is done.
                 task_shared
@@ -4536,7 +4573,7 @@ mod tests {
         let claude = claude_of(&shared, &path).await.expect("recorded");
 
         // Pasted into the live claude: no headless run.
-        run_prompt(Arc::clone(&shared), path.clone(), "hello".into()).await;
+        run_prompt(Arc::clone(&shared), path.clone(), "hello".into(), None).await;
         assert_eq!(status_of(&shared, &path).await, WorktreeStatus::Idle);
         assert_eq!(claude_of(&shared, &path).await, Some(claude));
 
@@ -4561,7 +4598,7 @@ mod tests {
                 ..claude
             },
         );
-        run_prompt(Arc::clone(&shared), path.clone(), "hello".into()).await;
+        run_prompt(Arc::clone(&shared), path.clone(), "hello".into(), None).await;
         assert_eq!(status_of(&shared, &path).await, WorktreeStatus::Running);
         assert_eq!(claude_of(&shared, &path).await, None);
     }
@@ -5379,10 +5416,12 @@ mod tests {
         );
     }
 
+    #[derive(Clone)]
     struct Recorder(
-        std::sync::Mutex<Vec<(bool, String)>>,
+        Arc<std::sync::Mutex<Vec<(bool, String)>>>,
         Duration,
-        std::sync::Mutex<Vec<AgentSettings>>,
+        Arc<std::sync::Mutex<Vec<AgentSettings>>>,
+        bool,
     );
 
     impl Recorder {
@@ -5421,8 +5460,11 @@ mod tests {
         }
 
         fn with_settings(&self, settings: &AgentSettings) -> Option<Arc<dyn AgentBackend>> {
+            if !self.3 {
+                return None;
+            }
             self.2.lock().unwrap().push(settings.clone());
-            None
+            Some(Arc::new(self.clone()))
         }
     }
 
@@ -5436,7 +5478,7 @@ mod tests {
                 when: Some("true".to_string()),
                 ..Default::default()
             }]);
-        let recorder = Arc::new(Recorder(Default::default(), turn, Default::default()));
+        let recorder = Arc::new(Recorder(Default::default(), turn, Default::default(), true));
         f.shared.projects.lock().await[0].backend = recorder.clone();
         (f, recorder)
     }
@@ -5742,6 +5784,100 @@ mod tests {
         assert_eq!(run("c", "t2").await, AutomationOutcome::Started);
         settle(&f.shared, &recorder, 3).await;
         assert_eq!(tuned().len(), 2, "a default rule uses the project's agent");
+    }
+
+    fn locked(f: &SchedulerFixture) -> AgentSettings {
+        set_rule(f, |r| {
+            r.agent_args = Some(vec!["--permission-mode".into(), "plan".into()]);
+            r.karazhan_mcp = Some(false);
+        });
+        f.shared.automations.read().unwrap()[0]
+            .agent
+            .clone()
+            .unwrap()
+    }
+
+    async fn refused(shared: &Arc<Shared>, path: &Path) -> String {
+        for _ in 0..500 {
+            if let Some(v) = shared.registry.lock().await.worktrees.get(path) {
+                if v.status == WorktreeStatus::Error {
+                    return v.last_summary.clone().unwrap_or_default();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("expected {} to end in Error", path.display());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_state_file_refuses_the_launch() {
+        let (f, recorder) = triggered_fixture(Duration::from_millis(5)).await;
+        let root = primary_root(&f.shared).await;
+        let path = root.join("wt-a");
+        seed_worktree(&f.shared, &path, false, None).await;
+        std::fs::write(root.join(".karazhan").join("state.toml"), "not [toml").unwrap();
+        handle_client_msg(
+            &f.shared,
+            ClientMsg::RunPrompt {
+                worktree_path: path.clone(),
+                prompt: "hello".to_string(),
+            },
+        )
+        .await;
+        let why = refused(&f.shared, &path).await;
+        assert!(why.contains("cannot read its agent settings"), "{why}");
+        assert!(recorder.calls().is_empty(), "nothing launched");
+    }
+
+    #[tokio::test]
+    async fn a_backend_that_cannot_apply_the_settings_refuses_the_launch() {
+        let (f, _) = triggered_fixture(Duration::from_millis(5)).await;
+        let plain = Arc::new(Recorder(
+            Default::default(),
+            Duration::from_millis(5),
+            Default::default(),
+            false,
+        ));
+        f.shared.projects.lock().await[0].backend = plain.clone();
+        locked(&f);
+        let outcome =
+            scheduler::run_now(&f.shared, "scout", &keyed("x", "t1"), local_at(9, 0)).await;
+        assert_eq!(outcome, AutomationOutcome::Started);
+        let keys = scheduler::trigger::keys_path(&f.state_path);
+        let worktree = scheduler::trigger::lookup(&keys, "scout", "t1")
+            .unwrap()
+            .worktree;
+        let why = refused(&f.shared, &worktree).await;
+        assert!(why.contains("cannot apply"), "{why}");
+        assert!(
+            plain.calls().is_empty(),
+            "nothing launched with the defaults"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_keyed_follow_up_keeps_the_settings_after_its_state_entry_is_wiped() {
+        let (f, recorder) = triggered_fixture(Duration::from_millis(5)).await;
+        let want = locked(&f);
+        let run = |input: &'static str| {
+            let shared = Arc::clone(&f.shared);
+            async move {
+                scheduler::run_now(&shared, "scout", &keyed(input, "t1"), local_at(9, 0)).await
+            }
+        };
+        assert_eq!(run("a").await, AutomationOutcome::Started);
+        settle(&f.shared, &recorder, 1).await;
+        let keys = scheduler::trigger::keys_path(&f.state_path);
+        let worktree = scheduler::trigger::lookup(&keys, "scout", "t1")
+            .unwrap()
+            .worktree;
+        let root = primary_root(&f.shared).await;
+        state::update(&root, |st| st.remove_worktree(&worktree)).unwrap();
+
+        assert_eq!(run("b").await, AutomationOutcome::Started);
+        settle(&f.shared, &recorder, 2).await;
+        assert!(recorder.calls()[1].0, "a follow-up in the same worktree");
+        assert_eq!(*recorder.2.lock().unwrap(), [want.clone(), want]);
     }
 
     #[tokio::test]
