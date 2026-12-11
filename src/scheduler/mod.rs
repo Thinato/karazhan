@@ -236,7 +236,6 @@ async fn fire(
         }
     }
 
-    let prompt = trigger::prompt(&body, trigger.input.as_deref());
     let keyed = trigger
         .key
         .as_deref()
@@ -271,11 +270,14 @@ async fn fire(
         shared.error(None, format!("automation `{}`: {why}", a.name));
         return AutomationOutcome::Error(why);
     }
-    if let Some(worktree) = follow_up {
+    if let (Some(worktree), Some((path, key))) = (follow_up, &keyed) {
         tracing::info!(automation = %a.name, "automations: follow-up in its keyed worktree");
-        daemon::run_continue_session(Arc::clone(shared), worktree, prompt);
+        remember(path, a, key, &worktree, now);
+        let prompt = trigger::follow_up(&body, trigger.input.as_deref());
+        daemon::send_follow_up(shared, worktree, prompt).await;
         return AutomationOutcome::Started;
     }
+    let prompt = trigger::prompt(&body, trigger.input.as_deref());
     tracing::info!(automation = %a.name, ?slot, "automations: starting worktree");
     let started = daemon::new_worktree(
         shared,
@@ -292,11 +294,15 @@ async fn fire(
     )
     .await;
     if let (Some((path, key)), Some(worktree)) = (&keyed, started) {
-        if let Err(e) = trigger::remember(path, &a.name, key, &worktree, now, a.key_for) {
-            tracing::warn!("automations: cannot save the key of `{}`: {e}", a.name);
-        }
+        remember(path, a, key, &worktree, now);
     }
     AutomationOutcome::Started
+}
+
+fn remember(path: &Path, a: &Automation, key: &str, worktree: &Path, now: DateTime<FixedOffset>) {
+    if let Err(e) = trigger::remember(path, &a.name, key, worktree, now, a.key_for) {
+        tracing::warn!("automations: cannot save the key of `{}`: {e}", a.name);
+    }
 }
 
 /// The project root and prompt body for `a`.

@@ -431,15 +431,17 @@ some-listener | karazhan automations run reply --input - --key C042/1718.33
   the block early. karazhan never logs or prints the input.
 - `--key <text>` keeps one conversation per key. The first run with a key
   starts a worktree and remembers it; a later run with the same key, less than
-  `key_hours` after that worktree started, is sent to it as a follow-up (the
-  agent continues its session) instead of starting a new one. When that
-  worktree's agent is running a turn, or an interactive one is waiting for
-  you, nothing starts and `run` exits with status **75**: retry later. A key
-  whose worktree is gone, being deleted or older than `key_hours` starts a
-  fresh worktree.
+  `key_hours` after the key's last run, is sent to it as a follow-up instead of
+  starting a new one: the agent continues its session and gets only the new
+  `<trigger-input>` block, not the prompt body again (with no `--input`, the
+  body). Each follow-up restarts the `key_hours` window, so a conversation that
+  stays active keeps its worktree. When that worktree's agent is running a
+  turn, or an interactive one is waiting for you, nothing starts and `run`
+  exits with status **75**: retry later. A key whose worktree is gone, being
+  deleted or idle for `key_hours` starts a fresh worktree.
 - `when` still runs before every triggered run, follow-ups included.
 - Keys live in `automation-keys.toml` next to the state file (mode 0600):
-  only the automation, the key, the worktree path and when it started.
+  only the automation, the key, the worktree path and the time of its last run.
 
 Any automation can be run this way; a scheduled one keeps its schedule too.
 

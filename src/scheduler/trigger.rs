@@ -47,14 +47,18 @@ pub fn read_input(source: &str) -> Result<String, String> {
 }
 
 pub fn prompt(body: &str, input: Option<&str>) -> String {
-    let Some(input) = input else {
-        return body.to_string();
-    };
-    format!(
-        "{}\n\n{OPEN}\n{NOTE}\n{}\n{CLOSE}>\n",
-        body.trim_end(),
-        escape(input)
-    )
+    match input {
+        Some(input) => format!("{}\n\n{}", body.trim_end(), fence(input)),
+        None => body.to_string(),
+    }
+}
+
+pub fn follow_up(body: &str, input: Option<&str>) -> String {
+    input.map_or_else(|| body.to_string(), fence)
+}
+
+fn fence(input: &str) -> String {
+    format!("{OPEN}\n{NOTE}\n{}\n{CLOSE}>\n", escape(input))
 }
 
 fn escape(input: &str) -> String {
@@ -165,6 +169,15 @@ mod tests {
             prompt("draft a reply\n", Some("can you help?")),
             format!("draft a reply\n\n<trigger-input>\n{NOTE}\ncan you help?\n</trigger-input>\n")
         );
+    }
+
+    #[test]
+    fn a_follow_up_sends_only_the_fenced_input() {
+        assert_eq!(
+            follow_up("draft a reply\n", Some("and now?")),
+            format!("<trigger-input>\n{NOTE}\nand now?\n</trigger-input>\n")
+        );
+        assert_eq!(follow_up("draft a reply\n", None), "draft a reply\n");
     }
 
     #[test]
