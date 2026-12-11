@@ -62,7 +62,7 @@ struct Args {
 
 #[derive(clap::Subcommand, Debug)]
 enum Command {
-    /// List scheduled automations, run one now, or enable/disable one
+    /// List automations, run one now (optionally with input and a conversation key), or enable/disable one
     Automations {
         #[command(subcommand)]
         action: Option<AutomationsAction>,
@@ -94,8 +94,17 @@ enum FeedbackAction {
 
 #[derive(clap::Subcommand, Debug)]
 enum AutomationsAction {
-    /// Run an automation now, ignoring its schedule but still checking `when`
-    Run { name: String },
+    /// Run an automation now, ignoring its schedule but still checking `when`.
+    /// A run that cannot start yet is queued (exit 0) and starts on its own later
+    Run {
+        name: String,
+        /// File whose text (UTF-8, at most 64 KiB) is added to the prompt as data; `-` reads stdin
+        #[arg(long, value_name = "FILE|-")]
+        input: Option<String>,
+        /// Conversation key: runs with the same key within `key_hours` continue the same worktree
+        #[arg(long)]
+        key: Option<String>,
+    },
     /// Set `enabled = true` on an automation in the global config
     Enable { name: String },
     /// Set `enabled = false` on an automation in the global config
@@ -188,7 +197,16 @@ fn main() -> Result<()> {
         Some(Command::Automations { action }) => {
             let (name, enabled) = match action {
                 None => return client::automations(None),
-                Some(AutomationsAction::Run { name }) => return client::automations(Some(name)),
+                Some(AutomationsAction::Run { name, input, key }) => {
+                    let input = input
+                        .as_deref()
+                        .map(scheduler::trigger::read_input)
+                        .transpose()
+                        .map_err(anyhow::Error::msg)?;
+                    let trigger = scheduler::trigger::Trigger { input, key };
+                    trigger.check().map_err(anyhow::Error::msg)?;
+                    return client::automations(Some((name, trigger)));
+                }
                 Some(AutomationsAction::Enable { name }) => (name, true),
                 Some(AutomationsAction::Disable { name }) => (name, false),
             };

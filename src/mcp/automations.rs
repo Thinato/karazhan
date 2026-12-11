@@ -9,6 +9,7 @@ use super::tools::{
 use crate::ipc::{AutomationOutcome, AutomationView};
 use crate::prompts::store::PromptStore;
 use crate::scheduler::config::Automation;
+use crate::scheduler::trigger::Trigger;
 use crate::ui::automations::{days_short, times};
 use crate::worktree::WorktreeStatus;
 
@@ -41,7 +42,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "list_automations",
-            description: "List the scheduled automations: project, prompt, schedule, whether a `when` check gates it, next run, last fired and last outcome.",
+            description: "List the automations: project, prompt, schedule (or on trigger), whether a `when` check gates it, next run, last fired and last outcome.",
             schema: schema(json!({}), &[]),
             read_only: true,
             destructive: false,
@@ -49,9 +50,13 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "run_automation",
-            description: "Run an automation now, ignoring its schedule but still checking its `when`. Starts a new worktree when it runs.",
+            description: "Run an automation now, ignoring its schedule but still checking its `when`. Starts a new worktree when it runs; with a `key` seen within the automation's key_hours, sends a follow-up to that key's worktree instead. A run that cannot start yet (the key's worktree is busy, max_running is reached, or `when` fails with wait_for_when) is queued and starts on its own later.",
             schema: schema(
-                json!({ "name": { "type": "string", "description": "Automation name (see list_automations)." } }),
+                json!({
+                    "name": { "type": "string", "description": "Automation name (see list_automations)." },
+                    "input": { "type": "string", "description": "Text appended to the prompt as data, at most 64 KiB. Never shown back." },
+                    "key": { "type": "string", "description": "Conversation key: runs with the same key continue the same worktree." },
+                }),
                 &["name"],
             ),
             read_only: false,
@@ -61,14 +66,14 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "add_automation",
             description: "Add an [[automations]] entry to the global karazhan config. The daemon picks it up within 30s.",
-            schema: schema(automation_props(), &["name", "project", "prompt", "at"]),
+            schema: schema(automation_props(), &["name", "project", "prompt"]),
             read_only: false,
             destructive: false,
             call: add_automation,
         },
         Tool {
             name: "update_automation",
-            description: "Change fields of an automation in the global karazhan config; other fields, comments and the rest of the file stay as they are. Pass null to drop an optional field (days, when, when_timeout_seconds, catch_up_minutes, keep_days, enabled) back to its default. The daemon picks it up within 30s.",
+            description: "Change fields of an automation in the global karazhan config; other fields, comments and the rest of the file stay as they are. Pass null to drop an optional field (days, at, when, when_timeout_seconds, catch_up_minutes, keep_days, key_hours, enabled, agent_args, agent_continue_args, karazhan_mcp, setup, max_running, wait_for_when, wait_hours) back to its default. The daemon picks it up within 30s.",
             schema: schema(automation_props(), &["name"]),
             read_only: false,
             destructive: true,
@@ -96,12 +101,20 @@ fn automation_props() -> serde_json::Value {
         "project": { "type": "string", "description": "Project name (see list_projects)." },
         "prompt": { "type": "string", "description": "Prompt slug in the project's library (see list_prompts)." },
         "days": strings("Weekdays such as [\"mon\", \"fri\"]; default every day."),
-        "at": strings("Local times HH:MM, at least one."),
+        "at": strings("Local times HH:MM. Leave out, with days, for an automation that only runs on run_automation."),
         "when": { "type": ["string", "null"], "description": "Shell check run in the project root before firing; exit 0 = go. Never shown back." },
         "when_timeout_seconds": count("Timeout of the `when` check; default 10."),
         "catch_up_minutes": count("How late a missed time may still fire; default 120."),
         "keep_days": count("Days a finished worktree it started is kept; default 3."),
+        "key_hours": count("Hours a run `key` keeps going to the worktree it started; default 4."),
         "enabled": { "type": ["boolean", "null"], "description": "Default true." },
+        "agent_args": strings("Replace the project's [agent] args for this automation's runs."),
+        "agent_continue_args": strings("Replace the project's [agent] continue_args for this automation's runs."),
+        "karazhan_mcp": { "type": ["boolean", "null"], "description": "false: its runs get no karazhan MCP. Default true." },
+        "setup": { "type": ["boolean", "null"], "description": "false: skip the project's setup_command. Default true." },
+        "max_running": { "type": ["integer", "null"], "minimum": 1, "description": "At most this many of its worktrees Running; more runs wait." },
+        "wait_for_when": { "type": ["boolean", "null"], "description": "A run_automation whose `when` fails waits instead of being skipped. Default false." },
+        "wait_hours": count("Hours a waiting run is kept before it expires; default 24."),
     })
 }
 
@@ -115,12 +128,16 @@ fn config_rules(ctx: &Ctx) -> Vec<Automation> {
 }
 
 fn describe(r: &Automation) -> String {
-    let mut line = format!(
-        " prompt={} schedule={} at {}",
-        r.prompt,
-        days_short(&r.days),
-        times(&r.at)
-    );
+    let mut line = if r.on_trigger() {
+        format!(" prompt={} schedule=on trigger", r.prompt)
+    } else {
+        format!(
+            " prompt={} schedule={} at {}",
+            r.prompt,
+            days_short(&r.days),
+            times(&r.at)
+        )
+    };
     if r.when.is_some() {
         line += " gated by a `when` check";
     }
@@ -316,6 +333,9 @@ fn automations_text(views: &[AutomationView], rules: &[Automation]) -> String {
                 time(v.next_run),
                 time(v.last_fired)
             );
+            if v.waiting > 0 {
+                line += &format!("  waiting: {}", v.waiting);
+            }
             if let Some(o) = &v.last_outcome {
                 let when = r.and_then(|r| r.when.as_deref());
                 line += &format!(
@@ -349,6 +369,10 @@ fn outcome_text(
             scrub(why, when)
         )),
         AutomationOutcome::Error(why) => Err(format!("{name}: {}", scrub(why, when))),
+        AutomationOutcome::Queued(why) => Ok(format!(
+            "{name}: queued, {why}; it starts on its own once it can, or expires after the automation's wait_hours"
+        )),
+        AutomationOutcome::Expired => Ok(format!("{name}: {outcome}")),
     }
 }
 
@@ -356,7 +380,15 @@ fn run_automation(ctx: &mut Ctx, args: &Args) -> Result<String, ToolError> {
     let name = str_arg(args, "name")?
         .filter(|n| !n.trim().is_empty())
         .ok_or("`name` is required")?;
-    let outcome = ctx.daemon.run_automation(name).map_err(daemon_error)?;
+    let trigger = Trigger {
+        input: str_arg(args, "input")?.map(str::to_string),
+        key: str_arg(args, "key")?.map(str::to_string),
+    };
+    trigger.check()?;
+    let outcome = ctx
+        .daemon
+        .run_automation(name, trigger)
+        .map_err(daemon_error)?;
     let rules = config_rules(ctx);
     let when = rule(&rules, name).and_then(|r| r.when.as_deref());
     Ok(outcome_text(name, &outcome, when)?)
@@ -393,14 +425,17 @@ mod tests {
             name: "scout".into(),
             project: "core".into(),
             enabled: true,
+            on_trigger: false,
             next_run: None,
             last_fired: None,
             last_outcome: Some(format!(
                 "manual run: condition not met: `when` exited with status 6: curl: (6) Could not resolve host: ci.internal.example ({WHEN})"
             )),
             last_outcome_at: None,
+            waiting: 1,
         }];
         let text = automations_text(&views, &rules());
+        assert!(text.contains("waiting: 1"), "{text}");
         assert!(!text.contains("ci.internal.example"), "{text}");
         assert!(text.contains("gated by a `when` check"), "{text}");
         assert!(text.contains("schedule=weekdays at 09:00"), "{text}");
@@ -428,6 +463,28 @@ mod tests {
             None,
         );
         assert_eq!(err.unwrap_err(), "nope: unknown automation");
+        let queued = outcome_text(
+            "reply",
+            &AutomationOutcome::Queued("earlier runs are waiting".into()),
+            None,
+        )
+        .unwrap();
+        assert!(
+            queued.starts_with("reply: queued, earlier runs are waiting"),
+            "{queued}"
+        );
+    }
+
+    #[test]
+    fn a_trigger_only_rule_is_described_as_on_trigger() {
+        let raw = crate::scheduler::config::AutomationRule {
+            name: "reply".into(),
+            project: "core".into(),
+            prompt: "draft".into(),
+            ..Default::default()
+        };
+        let r = &crate::scheduler::config::compile(&[raw])[0];
+        assert_eq!(describe(r), " prompt=draft schedule=on trigger");
     }
 
     #[test]

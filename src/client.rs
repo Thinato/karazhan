@@ -397,14 +397,18 @@ async fn send_once(msg: ClientMsg) -> Result<()> {
 
 /// `karazhan automations [run <name>]`: list the automations, or fire one
 /// now, through the daemon (started or restarted the way the TUI does).
-pub fn automations(run: Option<String>) -> Result<()> {
+pub fn automations(run: Option<(String, crate::scheduler::trigger::Trigger)>) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
         let msg = match run {
             None => ClientMsg::ListAutomations,
-            Some(name) => ClientMsg::RunAutomation { name },
+            Some((name, trigger)) => ClientMsg::RunAutomation {
+                name,
+                input: trigger.input,
+                key: trigger.key,
+            },
         };
         let mut a = attach(&ipc::resolve_socket_path()).await?;
         ipc::write_frame_async(&mut a.write_half, &msg).await?;
@@ -416,7 +420,10 @@ pub fn automations(run: Option<String>) -> Result<()> {
                 }
                 SupervisorMsg::AutomationRun { name, outcome } => {
                     let line = outcome_line(&name, &outcome);
-                    if outcome != ipc::AutomationOutcome::Started {
+                    if !matches!(
+                        outcome,
+                        ipc::AutomationOutcome::Started | ipc::AutomationOutcome::Queued(_)
+                    ) {
                         bail!(line);
                     }
                     println!("{line}");
@@ -461,6 +468,7 @@ where
         "ENABLED".to_string(),
         "NEXT RUN".to_string(),
         "LAST FIRED".to_string(),
+        "WAITING".to_string(),
         "LAST OUTCOME".to_string(),
     ]];
     for a in automations {
@@ -472,12 +480,17 @@ where
             a.name.clone(),
             a.project.clone(),
             if a.enabled { "yes" } else { "no" }.to_string(),
-            time(a.next_run),
+            if a.on_trigger {
+                "on trigger".to_string()
+            } else {
+                time(a.next_run)
+            },
             time(a.last_fired),
+            a.waiting.to_string(),
             outcome,
         ]);
     }
-    let widths: Vec<usize> = (0..5)
+    let widths: Vec<usize> = (0..6)
         .map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
         .collect();
     let mut out = String::new();
@@ -485,7 +498,7 @@ where
         for (cell, width) in row.iter().zip(&widths) {
             out.push_str(&format!("{cell:<width$}  "));
         }
-        out.push_str(&row[5]);
+        out.push_str(&row[6]);
         out.push('\n');
     }
     out
@@ -582,6 +595,13 @@ mod tests {
             outcome_line("nope", &Error("unknown automation".into())),
             "nope: unknown automation"
         );
+        assert_eq!(
+            outcome_line(
+                "reply",
+                &Queued("max_running runs are already running".into())
+            ),
+            "reply: queued: max_running runs are already running"
+        );
     }
 
     #[test]
@@ -592,28 +612,46 @@ mod tests {
                 name: "scout".into(),
                 project: "core".into(),
                 enabled: true,
+                on_trigger: false,
                 next_run: Some(at),
                 last_fired: Some(at),
                 last_outcome: Some("started".into()),
                 last_outcome_at: Some(at),
+                waiting: 0,
             },
             ipc::AutomationView {
                 name: "nightly-cleanup".into(),
                 project: "web".into(),
                 enabled: false,
+                on_trigger: false,
                 next_run: None,
                 last_fired: None,
                 last_outcome: None,
                 last_outcome_at: None,
+                waiting: 0,
+            },
+            ipc::AutomationView {
+                name: "reply".into(),
+                project: "web".into(),
+                enabled: true,
+                on_trigger: true,
+                next_run: None,
+                last_fired: None,
+                last_outcome: None,
+                last_outcome_at: None,
+                waiting: 2,
             },
         ];
         let table = automations_table(&views, at);
         let lines: Vec<&str> = table.lines().collect();
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 4);
         assert!(lines[0].starts_with("NAME             PROJECT  ENABLED  NEXT RUN"));
         assert!(lines[1].starts_with("scout            core     yes      Mon 2026-06-15 09:00"));
         assert!(lines[1].ends_with("started (Mon 2026-06-15 09:00)"));
         assert!(lines[2].starts_with("nightly-cleanup  web      no       -"));
+        assert!(lines[3].starts_with("reply            web      yes      on trigger"));
+        assert!(lines[0].contains("LAST FIRED            WAITING  LAST OUTCOME"));
+        assert!(lines[3].ends_with("-                     2        -"));
         assert!(automations_table(&[], at).starts_with("no automations"));
     }
 

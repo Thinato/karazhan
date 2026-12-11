@@ -1431,7 +1431,13 @@ impl App {
                 if let Some(a) = self.automations.get(view.selected) {
                     let name = a.name.clone();
                     self.set_status(format!("{name}: running…"));
-                    self.client.send(ClientMsg::RunAutomation { name }).await;
+                    self.client
+                        .send(ClientMsg::RunAutomation {
+                            name,
+                            input: None,
+                            key: None,
+                        })
+                        .await;
                 }
             }
             KeyCode::Enter => self.open_latest_run(),
@@ -2237,10 +2243,12 @@ mod tests {
             name: "scout".into(),
             project: "p".into(),
             enabled: true,
+            on_trigger: false,
             next_run: None,
             last_fired: None,
             last_outcome: None,
             last_outcome_at: None,
+            waiting: 0,
         }];
 
         app.handle_automations_key(KeyCode::Char('x')).await;
@@ -3001,10 +3009,12 @@ mod tests {
             name: "scout".into(),
             project: "core".into(),
             enabled: true,
+            on_trigger: false,
             next_run: None,
             last_fired: None,
             last_outcome: None,
             last_outcome_at: None,
+            waiting: 0,
         }];
         app.set_tab(Tab::Automations);
         (app, rx)
@@ -3017,7 +3027,7 @@ mod tests {
         app.handle_crossterm_event(press(KeyCode::Char('r'))).await;
         assert!(matches!(
             rx.try_recv(),
-            Ok(ClientMsg::RunAutomation { name }) if name == "scout"
+            Ok(ClientMsg::RunAutomation { name, input: None, key: None }) if name == "scout"
         ));
         assert_eq!(app.status_message.as_deref(), Some("scout: running…"));
         app.handle_app_event(AppEvent::AutomationRun {

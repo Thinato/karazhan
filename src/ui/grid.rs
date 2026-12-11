@@ -1428,10 +1428,12 @@ pub(crate) mod tests {
             name: name.into(),
             project: "p".into(),
             enabled,
+            on_trigger: false,
             next_run,
             last_fired: None,
             last_outcome: None,
             last_outcome_at: None,
+            waiting: 0,
         };
         use chrono::TimeZone;
         let list = vec![

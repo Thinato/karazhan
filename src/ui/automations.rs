@@ -8,6 +8,7 @@ use ratatui::{
 };
 
 use crate::ipc::{AutomationView, WorktreeView};
+use crate::project_config::AgentSettings;
 use crate::scheduler::config::Automation;
 use crate::ui::grid::{fit_spans, pad, row_glyph, scroll_offset, short_folder, status_label};
 
@@ -80,6 +81,20 @@ impl AutomationsView {
     }
 }
 
+fn agent_line(agent: &AgentSettings) -> String {
+    let mut parts = Vec::new();
+    if agent.args.is_some() {
+        parts.push("own args");
+    }
+    if agent.continue_args.is_some() {
+        parts.push("own continue args");
+    }
+    if !agent.karazhan_mcp {
+        parts.push("no karazhan MCP");
+    }
+    parts.join(" · ")
+}
+
 fn rule_for<'a>(rules: &'a [Automation], name: &str) -> Option<&'a Automation> {
     rules.iter().find(|r| r.name == name)
 }
@@ -95,9 +110,17 @@ where
     Tz::Offset: std::fmt::Display,
 {
     match view.next_run {
+        _ if view.on_trigger => "on trigger".to_string(),
         Some(t) if is_enabled(data.rules, view) => when(t, &data.tz),
         _ => "off".to_string(),
     }
+}
+
+fn schedule(rule: &Automation, days: fn(&[Weekday]) -> String, sep: &str) -> String {
+    if rule.on_trigger() {
+        return "on trigger".to_string();
+    }
+    format!("{}{sep}{}", days(&rule.days), times(&rule.at))
 }
 
 pub fn days_short(days: &[Weekday]) -> String {
@@ -192,7 +215,7 @@ where
             Color::DarkGray
         });
         let schedule = rule_for(data.rules, &view.name)
-            .map(|r| format!("{} {}", days_short(&r.days), times(&r.at)))
+            .map(|r| schedule(r, days_short, " "))
             .unwrap_or_default();
         let next = next_run(data, view);
         let glyph_color = if is_enabled(data.rules, view) {
@@ -227,14 +250,17 @@ where
         }
         spans.push(Span::styled(next, base.fg(glyph_color)));
         lines.push(full_width(spans, base, width));
-        lines.push(full_width(
-            vec![Span::styled(
-                format!("     {}", last_line(view, &data.tz)),
-                dim,
-            )],
-            base,
-            width,
-        ));
+        let mut second = vec![Span::styled(
+            format!("     {}", last_line(view, &data.tz)),
+            dim,
+        )];
+        if view.waiting > 0 {
+            second.push(Span::styled(
+                format!(" · {} waiting", view.waiting),
+                base.fg(Color::Yellow),
+            ));
+        }
+        lines.push(full_width(second, base, width));
     }
     lines
 }
@@ -288,10 +314,7 @@ where
                 "prompt",
                 format!("{}  (.karazhan/prompts/{}.md)", rule.prompt, rule.prompt),
             ));
-            lines.push(kv(
-                "schedule",
-                format!("{} at {}", days_long(&rule.days), times(&rule.at)),
-            ));
+            lines.push(kv("schedule", schedule(rule, days_long, " at ")));
             lines.push(kv(
                 "runs only if",
                 match rule.when {
@@ -302,14 +325,40 @@ where
                     None => "always".to_string(),
                 },
             ));
-            lines.push(kv(
-                "catch-up",
-                format!("{} min after a missed slot", rule.catch_up.num_minutes()),
-            ));
+            lines.push(if rule.on_trigger() {
+                kv(
+                    "run key",
+                    format!("continues its worktree for {} h", rule.key_for.num_hours()),
+                )
+            } else {
+                kv(
+                    "catch-up",
+                    format!("{} min after a missed slot", rule.catch_up.num_minutes()),
+                )
+            });
             lines.push(kv(
                 "cleanup",
                 format!("finished runs kept {} days", rule.keep_for.num_days()),
             ));
+            if let Some(agent) = &rule.agent {
+                lines.push(kv("agent", agent_line(agent)));
+            }
+            if !rule.setup {
+                lines.push(kv("setup", "skipped".to_string()));
+            }
+            if let Some(max) = rule.max_running {
+                lines.push(kv("max running", max.to_string()));
+            }
+            if view.waiting > 0 || rule.max_running.is_some() || rule.wait_for_when {
+                lines.push(kv(
+                    "waiting",
+                    format!(
+                        "{} (each kept {} h)",
+                        view.waiting,
+                        rule.wait_for.num_hours()
+                    ),
+                ));
+            }
         }
     }
     lines.push(kv(
@@ -370,10 +419,12 @@ mod tests {
             name: "scout".into(),
             project: "core".into(),
             enabled: true,
+            on_trigger: false,
             next_run: Some(at(9, 9)),
             last_fired: Some(at(7, 9)),
             last_outcome: outcome.map(str::to_string),
             last_outcome_at: outcome.map(|_| at(8, 13)),
+            waiting: 0,
         }
     }
 
@@ -525,6 +576,95 @@ mod tests {
             text(&list_lines(&compact, 0, 31)[0]),
             "› ⏱ scout            Wed 09:00 "
         );
+    }
+
+    #[test]
+    fn a_trigger_only_automation_shows_on_trigger() {
+        let mut r = rule(&[], None);
+        r.at.clear();
+        r.days.clear();
+        let rules = vec![r];
+        let mut v = view(None);
+        v.on_trigger = true;
+        v.next_run = None;
+        let automations = [v];
+        let data = AutomationsData {
+            automations: &automations,
+            rules: &rules,
+            worktrees: &[],
+            compact: false,
+            tz: utc(),
+        };
+        assert_eq!(
+            text(&list_lines(&data, 0, 70)[0]).trim_end(),
+            "› ⏱ scout            core      on trigger            on trigger"
+        );
+        let detail: Vec<String> = detail_lines(&data, &automations[0])
+            .iter()
+            .map(text)
+            .collect();
+        assert!(detail.contains(&"schedule     on trigger".to_string()));
+        assert!(!detail.concat().contains("catch-up"));
+        assert!(detail.contains(&"run key      continues its worktree for 4 h".to_string()));
+        assert_eq!(detail.last().unwrap(), "  next       on trigger");
+    }
+
+    #[test]
+    fn waiting_runs_and_agent_settings_render() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let rules = compile(&[AutomationRule {
+            name: "scout".into(),
+            project: "core".into(),
+            prompt: "scout".into(),
+            karazhan_mcp: Some(false),
+            agent_args: Some(vec!["--permission-mode".into(), "plan".into()]),
+            setup: Some(false),
+            max_running: Some(2),
+            ..Default::default()
+        }]);
+        let mut v = view(Some("manual run: queued: earlier runs are waiting"));
+        v.on_trigger = true;
+        v.waiting = 3;
+        let automations = [v];
+        let data = AutomationsData {
+            automations: &automations,
+            rules: &rules,
+            worktrees: &[],
+            compact: false,
+            tz: utc(),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(140, 20)).unwrap();
+        terminal
+            .draw(|frame| {
+                let [list, detail] =
+                    Layout::horizontal([Constraint::Length(80), Constraint::Min(0)])
+                        .areas(frame.area());
+                AutomationsView::default().render(frame, list, detail, &data);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let screen = rows.join("\n");
+        assert!(
+            rows[1].contains(
+                "└ last: Tue 13:00 manual · queued: earlier runs are waiting · 3 waiting"
+            ),
+            "{screen}"
+        );
+        for want in [
+            "agent        own args · no karazhan MCP",
+            "setup        skipped",
+            "max running  2",
+            "waiting      3 (each kept 24 h)",
+        ] {
+            assert!(screen.contains(want), "{want}\n{screen}");
+        }
     }
 
     #[test]

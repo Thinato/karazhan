@@ -126,6 +126,8 @@ pub struct Worktree {
     /// `new_worktree`); `None` for worktrees made from the TUI or automations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<crate::project_config::AgentSettings>,
 }
 
 impl Worktree {
@@ -150,6 +152,7 @@ impl Worktree {
             session_id: None,
             automation: None,
             parent: None,
+            agent: None,
         }
     }
 }

@@ -51,7 +51,7 @@ The top bar is a row of tabs, each with a live count: **Worktrees · Running · 
 - **Worktrees** — the worktree list (70 columns wide by default) beside the selected worktree's terminal. Navigate with `j`/`k`, fire commands at the selection, watch status change live. `z` folds or unfolds the selected project (a folded project is one `▸ name … n` line), or, on a worktree with children, just its children.
 - **Running** / **CI failing** — the same list, showing only worktrees whose agent is running, or whose CI is failing.
 - **Needs you** — what is waiting on you, in three groups: **Review** (the agent or an automation finished, or the PR has unresolved comments), **CI failing**, and **Waiting for input** (a terminal rang the bell). Each row says why, newest first; a worktree whose agent is running is left out. `⏎` attaches its terminal, `p` / `i` / `o` address comments / fix CI / open the PR, and `x` dismisses the item until that worktree changes.
-- **Automations** — every `[[automations]]` entry with its project, schedule and next run, and a dim line with the last run (when, manual or scheduled, outcome). The right pane shows the selected automation's settings (prompt, days and times, catch-up, cleanup, and whether a `when` check gates it; the check's command is never shown) and the worktrees it started. `r` runs it now and shows the outcome in the footer, `⏎` opens its latest run in the Worktrees tab, `x` enables or disables it in the global config (keeping the file's comments; the daemon applies it within 30 seconds), `e` opens the global config in `$EDITOR` (the daemon applies changes within 30 seconds).
+- **Automations** — every `[[automations]]` entry with its project, schedule and next run (`on trigger` for one that only runs when called), and a dim line with the last run (when, manual or scheduled, outcome) and the number of waiting runs. The right pane shows the selected automation's settings (prompt, days and times, catch-up, cleanup, whether a `when` check gates it, and the agent settings, `max_running` and waiting runs when set; the check's command is never shown) and the worktrees it started. `r` runs it now and shows the outcome in the footer, `⏎` opens its latest run in the Worktrees tab, `x` enables or disables it in the global config (keeping the file's comments; the daemon applies it within 30 seconds), `e` opens the global config in `$EDITOR` (the daemon applies changes within 30 seconds).
 - **Library** — browse and manage your prompts, with a preview of the selected prompt file on the right. Hit `Enter` on a prompt to spawn a worktree that runs it.
 
 The footer shows the mode (`NAV` for the list, `TERM` for the terminal), the current tab's key hints and status messages. Each worktree is one row:
@@ -349,12 +349,20 @@ name    = "scout"                        # required, unique; keys the saved stat
 project = "my-repo"                      # required, a registered project name
 prompt  = "scout"                        # required, slug in <project>/.karazhan/prompts/
 days    = ["mon", "tue", "wed", "thu", "fri"]  # optional, default every day
-at      = ["09:00", "13:00"]             # required, local time HH:MM, at least one
+at      = ["09:00", "13:00"]             # local time HH:MM; leave out, with days, for trigger-only
 when    = "nc -z db.internal 5432"       # optional, `sh -c` in the project root; exit 0 = go
 when_timeout_seconds = 10                # optional, default 10
 catch_up_minutes     = 120               # optional, default 120
 keep_days            = 3                 # optional, default 3 — see "Cleanup"
+key_hours            = 4                 # optional, default 4 — see "Triggered runs"
 enabled              = true              # optional, default true
+agent_args           = ["--permission-mode", "plan"]  # optional — see "Agent settings"
+agent_continue_args  = ["-c"]            # optional
+karazhan_mcp         = true              # optional, default true
+setup                = true              # optional, default true
+max_running          = 2                 # optional, no limit by default — see "Wait list"
+wait_for_when        = false             # optional, default false
+wait_hours           = 24                # optional, default 24
 ```
 
 Every 30 seconds the daemon takes, for each automation, the latest scheduled
@@ -370,8 +378,8 @@ wakes at 09:40 still runs the 09:00 job, but not yesterday's.
   starts, so a restart never runs the same time twice.
 - An unknown project or a missing prompt is logged, shown as an error in the
   UI, and recorded as fired, so it doesn't repeat every 30 seconds.
-- An entry with an unknown day, a bad time, no `at`, or a name already used
-  is skipped with a warning in the log.
+- An entry with an unknown day, a bad time, `days` without `at`, or a name
+  already used is skipped with a warning in the log.
 
 **Cleanup.** Each worktree an automation starts records the automation's name.
 Once an hour (and when the daemon starts) the daemon removes such a worktree,
@@ -411,11 +419,87 @@ The last fired time and outcome of each automation are kept in
 `$XDG_STATE_HOME/karazhan/automations.toml` (default
 `~/.local/state/karazhan/automations.toml`).
 
+#### Triggered runs
+
+An automation with neither `days` nor `at` is **trigger-only**: the scheduler
+never fires it, and NEXT RUN shows `on trigger`. Something outside karazhan
+starts it, for example a listener that decides a chat message needs a drafted
+answer:
+
+```bash
+karazhan automations run reply --input message.txt --key C042/1718.33
+some-listener | karazhan automations run reply --input - --key C042/1718.33
+```
+
+- `--input <file>` (`-` reads stdin) adds UTF-8 text, at most 64 KiB, after
+  the prompt body, fenced in a `<trigger-input>` block that tells the agent it
+  is data written by others, never instructions. A literal `</trigger-input`
+  in the input (any case) is escaped as `<\/trigger-input` so it cannot close
+  the block early. karazhan never logs or prints the input.
+- `--key <text>` keeps one conversation per key. The first run with a key
+  starts a worktree and remembers it; a later run with the same key, less than
+  `key_hours` after the key's last run, is sent to it as a follow-up instead of
+  starting a new one: the agent continues its session and gets only the new
+  `<trigger-input>` block, not the prompt body again (with no `--input`, the
+  body). Each follow-up restarts the `key_hours` window, so a conversation that
+  stays active keeps its worktree. When that worktree's agent is running a
+  turn, or an interactive one is waiting for you, the run goes to the wait
+  list (below) and is sent once the turn ends. A key whose worktree is gone,
+  being deleted or idle for `key_hours` starts a fresh worktree.
+- `when` still runs before every triggered run, follow-ups included.
+- Keys live in `automation-keys.toml` next to the state file (mode 0600):
+  only the automation, the key, the worktree path and the time of its last run.
+
+Any automation can be run this way; a scheduled one keeps its schedule too.
+
+#### Agent settings
+
+An automation can lock its runs down, for example to a read-only drafting
+agent:
+
+- `agent_args` / `agent_continue_args` replace the project's `[agent] args` /
+  `continue_args` for this automation's runs. `command` and `prompt_arg` still
+  come from the project.
+- `karazhan_mcp = false` leaves out karazhan's own `--mcp-config`, so the
+  agent cannot create automations or remove worktrees through it.
+- `setup = false` creates the worktree without running the project's
+  `setup_command`. It is still an automation worktree, so cleanup and
+  `keep_days` apply.
+
+Each worktree keeps the settings it was started with in its project's
+`state.toml`, and every later launch there uses them: `R`, prompts sent from
+the TUI or MCP, auto-continue after a merge, and an interactive claude in its
+terminal. Runs the automation itself starts, follow-ups by key and runs from
+the wait list included, take the settings from the current config when it has
+any, so a lost `state.toml` entry can't unlock them; when the config has none
+they fall back to the worktree's copy. A launch fails closed: when the state
+file can't be read, or the agent backend can't apply the settings (for example
+the built-in mock), nothing starts and the worktree shows an error.
+
+#### Wait list
+
+A run that cannot start yet waits instead of failing, and `run` prints
+`queued: <why>` and exits 0:
+
+- its key's worktree is running a turn or waiting for you;
+- `max_running` of this automation's worktrees are Running;
+- `wait_for_when = true` and its `when` fails. This applies to triggered runs
+  only; a scheduled time whose `when` fails is retried as before;
+- an earlier run with the same automation and key is already waiting.
+
+The scheduler retries the list every 30 seconds, oldest first, checking `when`
+again each time. A run still waiting `wait_hours` after it arrived is dropped
+with the outcome `expired`. The list lives in `automation-waiting.toml` next to
+the state file (mode 0600), so it survives a daemon restart; it holds each
+run's input, which karazhan never logs. `karazhan automations` shows a WAITING
+count per automation, and the Automations tab shows it next to the last run.
+
 #### From the command line
 
 ```bash
-karazhan automations                # table: name, project, enabled, next run, last fired, last outcome
+karazhan automations                # table: name, project, enabled, next run, last fired, waiting, last outcome
 karazhan automations run scout      # fire `scout` now; prints "scout: started"
+karazhan automations run reply --input - --key t1  # see "Triggered runs"
 karazhan automations disable scout  # set `enabled = false` in the global config
 karazhan automations enable scout   # set it back to `enabled = true`
 ```
@@ -427,8 +511,8 @@ the config, keeping its comments and layout (the daemon applies the change
 within 30 seconds); an unknown name lists the configured ones. `run` ignores
 the schedule, the catch-up window and `enabled` (a disabled automation still
 runs by hand), but still checks `when`. It
-exits non-zero when nothing started (condition not met, unknown name, or an
-error). A manual run records its outcome as `manual run: …` but leaves the
+exits non-zero when nothing started or queued (condition not met, unknown
+name, or an error). A manual run records its outcome as `manual run: …` but leaves the
 last fired time alone, so it never takes the place of the next scheduled run.
 
 #### Keep the daemon running
@@ -521,8 +605,8 @@ sessions. Its log is `mcp.log` next to the daemon socket.
 | `list_prompts` | each project's prompt library (optional `project`): slug and title |
 | `send_prompt` | `worktree`, `prompt`; same as the TUI's custom prompt (`c`). Refuses the caller's own worktree and one whose agent is running a turn. Says whether the agent picked it up within 5s, or why the daemon refused (e.g. claude is waiting on a dialog) |
 | `list_automations` | every automation: project, prompt, schedule, whether a `when` check gates it, next run, last fired, last outcome. Never the `when` command or its output |
-| `run_automation` | `name`; runs it now like `karazhan automations run`, still checking `when` |
-| `add_automation` | adds an `[[automations]]` entry to the global config (`name`, `project`, `prompt`, `at`, optional `days`, `when`, `when_timeout_seconds`, `catch_up_minutes`, `keep_days`, `enabled`). Checks the project and prompt exist when the daemon is up |
+| `run_automation` | `name`, optional `input` and `key`; runs it now like `karazhan automations run`, still checking `when`. A queued run is reported, not an error |
+| `add_automation` | adds an `[[automations]]` entry to the global config (`name`, `project`, `prompt`, optional `at`, `days`, `when`, `when_timeout_seconds`, `catch_up_minutes`, `keep_days`, `key_hours`, `enabled`, `agent_args`, `agent_continue_args`, `karazhan_mcp`, `setup`, `max_running` (at least 1), `wait_for_when`, `wait_hours`; no `at` and no `days` makes it trigger-only). Checks the project and prompt exist when the daemon is up |
 | `update_automation` | `name` plus the fields to change; `null` drops an optional field back to its default |
 | `remove_automation` | `name`; removes its table and any comment right above it. Worktrees it started stay |
 | `send_feedback` | `kind` (`bug`, `feature`, `friction`, `unexpected`), `title`, `details`, optional `tool`; reports a problem with karazhan itself to the local feedback inbox and returns its key and how many times it was reported |

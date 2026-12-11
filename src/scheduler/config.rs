@@ -6,9 +6,13 @@ use std::time::Duration;
 use chrono::{NaiveTime, TimeDelta, Weekday};
 use serde::{Deserialize, Serialize};
 
+use crate::project_config::AgentSettings;
+
 pub const DEFAULT_WHEN_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_CATCH_UP_MINUTES: u64 = 120;
 pub const DEFAULT_KEEP_DAYS: u64 = 3;
+pub const DEFAULT_KEY_HOURS: u64 = 4;
+pub const DEFAULT_WAIT_HOURS: u64 = 24;
 
 const ALL_DAYS: [Weekday; 7] = [
     Weekday::Mon,
@@ -36,7 +40,15 @@ pub struct AutomationRule {
     pub when_timeout_seconds: Option<u64>,
     pub catch_up_minutes: Option<u64>,
     pub keep_days: Option<u64>,
+    pub key_hours: Option<u64>,
     pub enabled: Option<bool>,
+    pub agent_args: Option<Vec<String>>,
+    pub agent_continue_args: Option<Vec<String>>,
+    pub karazhan_mcp: Option<bool>,
+    pub setup: Option<bool>,
+    pub max_running: Option<u64>,
+    pub wait_for_when: Option<bool>,
+    pub wait_hours: Option<u64>,
 }
 
 /// An automation that passed validation.
@@ -53,6 +65,18 @@ pub struct Automation {
     pub catch_up: TimeDelta,
     /// How long a finished worktree it started is kept (`keep_days`).
     pub keep_for: TimeDelta,
+    pub key_for: TimeDelta,
+    pub agent: Option<AgentSettings>,
+    pub setup: bool,
+    pub max_running: Option<usize>,
+    pub wait_for_when: bool,
+    pub wait_for: TimeDelta,
+}
+
+impl Automation {
+    pub fn on_trigger(&self) -> bool {
+        self.at.is_empty()
+    }
 }
 
 /// Validate raw `[[automations]]` entries, dropping invalid ones with a
@@ -115,7 +139,10 @@ fn validate(rule: &AutomationRule) -> Result<Automation, String> {
             return Err(format!("has no `{field}`"));
         }
     }
-    let days = if rule.days.is_empty() {
+    let on_trigger = rule.days.is_empty() && rule.at.is_empty();
+    let days = if on_trigger {
+        Vec::new()
+    } else if rule.days.is_empty() {
         ALL_DAYS.to_vec()
     } else {
         rule.days
@@ -126,8 +153,8 @@ fn validate(rule: &AutomationRule) -> Result<Automation, String> {
             })
             .collect::<Result<_, _>>()?
     };
-    if rule.at.is_empty() {
-        return Err("has no `at` time".to_string());
+    if rule.at.is_empty() && !on_trigger {
+        return Err("has `days` but no `at` time".to_string());
     }
     let at = rule
         .at
@@ -146,6 +173,18 @@ fn validate(rule: &AutomationRule) -> Result<Automation, String> {
         .ok()
         .and_then(TimeDelta::try_days)
         .unwrap_or(TimeDelta::MAX);
+    let key_for = hours(rule.key_hours.unwrap_or(DEFAULT_KEY_HOURS));
+    let max_running = match rule.max_running {
+        Some(0) => return Err("has `max_running = 0` (want at least 1)".to_string()),
+        n => n.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+    };
+    let karazhan_mcp = rule.karazhan_mcp.unwrap_or(true);
+    let agent = (rule.agent_args.is_some() || rule.agent_continue_args.is_some() || !karazhan_mcp)
+        .then(|| AgentSettings {
+            args: rule.agent_args.clone(),
+            continue_args: rule.agent_continue_args.clone(),
+            karazhan_mcp,
+        });
     Ok(Automation {
         name: rule.name.trim().to_string(),
         enabled: rule.enabled.unwrap_or(true),
@@ -160,7 +199,20 @@ fn validate(rule: &AutomationRule) -> Result<Automation, String> {
         ),
         catch_up,
         keep_for,
+        key_for,
+        agent,
+        setup: rule.setup.unwrap_or(true),
+        max_running,
+        wait_for_when: rule.wait_for_when.unwrap_or(false),
+        wait_for: hours(rule.wait_hours.unwrap_or(DEFAULT_WAIT_HOURS)),
     })
+}
+
+fn hours(n: u64) -> TimeDelta {
+    i64::try_from(n)
+        .ok()
+        .and_then(TimeDelta::try_hours)
+        .unwrap_or(TimeDelta::MAX)
 }
 
 #[cfg(test)]
@@ -185,7 +237,70 @@ mod tests {
         assert_eq!(a.when_timeout, Duration::from_secs(10));
         assert_eq!(a.catch_up, TimeDelta::minutes(120));
         assert_eq!(a.keep_for, TimeDelta::days(3));
+        assert_eq!(a.key_for, TimeDelta::hours(4));
         assert!(a.when.is_none());
+        assert!(!a.on_trigger());
+        assert_eq!(a.agent, None);
+        assert!(a.setup);
+        assert_eq!(a.max_running, None);
+        assert!(!a.wait_for_when);
+        assert_eq!(a.wait_for, TimeDelta::hours(24));
+    }
+
+    #[test]
+    fn agent_settings_caps_and_wait_are_parsed() {
+        let mut r = rule("reply");
+        r.agent_continue_args = Some(vec!["-c".to_string()]);
+        r.karazhan_mcp = Some(false);
+        r.setup = Some(false);
+        r.max_running = Some(2);
+        r.wait_for_when = Some(true);
+        r.wait_hours = Some(6);
+        let a = &compile(&[r])[0];
+        assert_eq!(
+            a.agent,
+            Some(AgentSettings {
+                args: None,
+                continue_args: Some(vec!["-c".to_string()]),
+                karazhan_mcp: false,
+            })
+        );
+        assert!(!a.setup);
+        assert_eq!(a.max_running, Some(2));
+        assert!(a.wait_for_when);
+        assert_eq!(a.wait_for, TimeDelta::hours(6));
+    }
+
+    #[test]
+    fn max_running_zero_is_an_error() {
+        let mut r = rule("capped");
+        r.max_running = Some(0);
+        assert_eq!(
+            compile_strict(&[r]).unwrap_err(),
+            "automation `capped` has `max_running = 0` (want at least 1)"
+        );
+    }
+
+    #[test]
+    fn no_days_and_no_at_is_trigger_only() {
+        let mut r = rule("listener");
+        r.at.clear();
+        r.key_hours = Some(1);
+        let a = &compile(&[r])[0];
+        assert!(a.on_trigger());
+        assert!(a.days.is_empty());
+        assert_eq!(a.key_for, TimeDelta::hours(1));
+    }
+
+    #[test]
+    fn days_without_at_is_an_error() {
+        let mut r = rule("half");
+        r.at.clear();
+        r.days = vec!["mon".to_string()];
+        assert_eq!(
+            compile_strict(&[r]).unwrap_err(),
+            "automation `half` has `days` but no `at` time"
+        );
     }
 
     #[test]
@@ -214,6 +329,7 @@ mod tests {
         bad_time.at = vec!["25:00".to_string()];
         let mut no_at = rule("c");
         no_at.at.clear();
+        no_at.days = vec!["mon".to_string()];
         let mut no_project = rule("d");
         no_project.project.clear();
         let mut no_prompt = rule("e");
