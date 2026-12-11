@@ -28,6 +28,13 @@ const FIELDS: &[(&str, Kind, bool)] = &[
     ("keep_days", Kind::Count, false),
     ("key_hours", Kind::Count, false),
     ("enabled", Kind::Bool, false),
+    ("agent_args", Kind::StrList, false),
+    ("agent_continue_args", Kind::StrList, false),
+    ("karazhan_mcp", Kind::Bool, false),
+    ("setup", Kind::Bool, false),
+    ("max_running", Kind::Count, false),
+    ("wait_for_when", Kind::Bool, false),
+    ("wait_hours", Kind::Count, false),
 ];
 
 pub enum Op<'a> {
@@ -276,6 +283,38 @@ at = ["16:00"]
     }
 
     #[test]
+    fn update_sets_the_agent_settings_caps_and_wait() {
+        let a = args(json!({
+            "name": "scout",
+            "agent_args": ["--permission-mode", "plan"],
+            "agent_continue_args": ["-c"],
+            "karazhan_mcp": false,
+            "setup": false,
+            "max_running": 2,
+            "wait_for_when": true,
+            "wait_hours": 6,
+        }));
+        let (text, edited) = apply(CONFIG, Op::Update("scout", &a)).unwrap();
+        for line in [
+            "agent_args = [\"--permission-mode\", \"plan\"]",
+            "agent_continue_args = [\"-c\"]",
+            "karazhan_mcp = false",
+            "setup = false",
+            "max_running = 2",
+            "wait_for_when = true",
+            "wait_hours = 6",
+        ] {
+            assert!(text.contains(&format!("{line}\n")), "{text}");
+        }
+        let edited = edited.unwrap();
+        assert!(!edited.agent.unwrap().karazhan_mcp);
+        assert!(!edited.setup);
+        assert_eq!(edited.max_running, Some(2));
+        assert!(edited.wait_for_when);
+        assert_eq!(edited.wait_for, chrono::TimeDelta::hours(6));
+    }
+
+    #[test]
     fn remove_drops_only_that_table() {
         let (text, edited) = apply(CONFIG, Op::Remove("report")).unwrap();
         assert!(edited.is_none());
@@ -326,6 +365,18 @@ at = ["16:00"]
             (
                 Op::Update("scout", &args(json!({"keep_days": -1}))),
                 "non-negative integer",
+            ),
+            (
+                Op::Update("scout", &args(json!({"max_running": 0}))),
+                "`max_running = 0` (want at least 1)",
+            ),
+            (
+                Op::Update("scout", &args(json!({"agent_args": ["--x", 1]}))),
+                "`agent_args` must be a list of strings",
+            ),
+            (
+                Op::Update("scout", &args(json!({"agent_args": "--x"}))),
+                "`agent_args` must be a list of strings",
             ),
             (
                 Op::Update("nope", &args(json!({"enabled": false}))),

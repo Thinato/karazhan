@@ -95,7 +95,7 @@ enum FeedbackAction {
 #[derive(clap::Subcommand, Debug)]
 enum AutomationsAction {
     /// Run an automation now, ignoring its schedule but still checking `when`.
-    /// Exits 75 when the worktree of `--key` is busy (retry later)
+    /// A run that cannot start yet is queued (exit 0) and starts on its own later
     Run {
         name: String,
         /// File whose text (UTF-8, at most 64 KiB) is added to the prompt as data; `-` reads stdin

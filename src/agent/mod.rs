@@ -20,6 +20,8 @@ pub mod session;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+
+use crate::project_config::AgentSettings;
 use tokio::process::Child;
 
 /// Coarse agent session status surfaced to the UI.
@@ -85,6 +87,9 @@ pub trait AgentBackend: Send + Sync {
         session_id: Option<&str>,
         prompt: &str,
     ) -> Result<SessionHandle>;
+    fn with_settings(&self, _settings: &AgentSettings) -> Option<std::sync::Arc<dyn AgentBackend>> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------

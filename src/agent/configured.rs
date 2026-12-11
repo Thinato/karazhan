@@ -19,7 +19,7 @@ use std::process::Stdio;
 use anyhow::{Context, Result};
 use tokio::process::Command;
 
-use crate::project_config::AgentConfig;
+use crate::project_config::{AgentConfig, AgentSettings};
 
 use super::{AgentBackend, SessionHandle};
 
@@ -31,6 +31,7 @@ pub struct ConfiguredBackend {
 }
 
 /// The karazhan MCP server handed to every real `claude` karazhan starts.
+#[derive(Clone)]
 pub struct McpInject {
     /// Directory holding the per-worktree config files (`<dir>/mcp/`).
     pub dir: PathBuf,
@@ -81,6 +82,13 @@ pub fn write_mcp_config(dir: &Path, exe: &Path, worktree: &Path) -> std::io::Res
 }
 
 impl ConfiguredBackend {
+    fn tuned(&self, settings: &AgentSettings) -> Self {
+        Self {
+            agent: settings.apply(&self.agent),
+            mcp: self.mcp.clone().filter(|_| settings.karazhan_mcp),
+        }
+    }
+
     /// argv after `command`: the MCP config first (`--mcp-config` takes several
     /// values, so it must be followed by a flag, never the prompt), then
     /// [`AgentConfig::build_args`].
@@ -166,6 +174,10 @@ impl AgentBackend for ConfiguredBackend {
             child: Some(child),
             sim: None,
         })
+    }
+
+    fn with_settings(&self, settings: &AgentSettings) -> Option<std::sync::Arc<dyn AgentBackend>> {
+        Some(std::sync::Arc::new(self.tuned(settings)))
     }
 }
 
@@ -278,6 +290,46 @@ mod tests {
             .unwrap();
         assert!(!args.iter().any(|a| a == "--mcp-config"));
         assert!(!tmp.path().join("mcp").exists());
+    }
+
+    #[test]
+    fn settings_replace_args_and_can_drop_the_mcp_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = backend("claude", tmp.path());
+        let wt = Path::new("/w/locked");
+        let settings = AgentSettings {
+            args: Some(vec!["--permission-mode".into(), "plan".into()]),
+            continue_args: None,
+            karazhan_mcp: false,
+        };
+        assert!(base.with_settings(&settings).is_some());
+        let tuned = base.tuned(&settings);
+        assert_eq!(
+            tuned.argv(wt, false, None, "go").unwrap(),
+            ["--permission-mode", "plan", "-p", "go"]
+        );
+        assert_eq!(
+            tuned.argv(wt, true, Some("ID"), "go").unwrap(),
+            [
+                "--resume",
+                "ID",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "-p",
+                "go"
+            ]
+        );
+        assert!(!tmp.path().join("mcp").exists());
+
+        let kept = AgentSettings {
+            karazhan_mcp: true,
+            ..settings
+        };
+        assert_eq!(
+            base.tuned(&kept).argv(wt, false, None, "go").unwrap()[0],
+            "--mcp-config"
+        );
     }
 
     #[test]

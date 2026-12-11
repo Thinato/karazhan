@@ -141,6 +141,31 @@ impl AgentConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_args: Option<Vec<String>>,
+    /// DISCLAIMER: a hand-edited entry without it reads as false, so a
+    /// locked-down worktree never gets the MCP back by accident.
+    #[serde(default)]
+    pub karazhan_mcp: bool,
+}
+
+impl AgentSettings {
+    pub fn apply(&self, agent: &AgentConfig) -> AgentConfig {
+        AgentConfig {
+            args: self.args.clone().unwrap_or_else(|| agent.args.clone()),
+            continue_args: self
+                .continue_args
+                .clone()
+                .unwrap_or_else(|| agent.continue_args.clone()),
+            ..agent.clone()
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // WorktreeSettings
 // ---------------------------------------------------------------------------

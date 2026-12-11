@@ -1433,6 +1433,7 @@ pub(crate) mod tests {
             last_fired: None,
             last_outcome: None,
             last_outcome_at: None,
+            waiting: 0,
         };
         use chrono::TimeZone;
         let list = vec![

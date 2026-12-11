@@ -420,11 +420,10 @@ pub fn automations(run: Option<(String, crate::scheduler::trigger::Trigger)>) ->
                 }
                 SupervisorMsg::AutomationRun { name, outcome } => {
                     let line = outcome_line(&name, &outcome);
-                    if outcome == ipc::AutomationOutcome::Busy {
-                        eprintln!("{line}");
-                        std::process::exit(BUSY_EXIT);
-                    }
-                    if outcome != ipc::AutomationOutcome::Started {
+                    if !matches!(
+                        outcome,
+                        ipc::AutomationOutcome::Started | ipc::AutomationOutcome::Queued(_)
+                    ) {
                         bail!(line);
                     }
                     println!("{line}");
@@ -435,8 +434,6 @@ pub fn automations(run: Option<(String, crate::scheduler::trigger::Trigger)>) ->
         }
     })
 }
-
-pub const BUSY_EXIT: i32 = 75;
 
 /// `karazhan automations run` output.  An error is already reported as one
 /// (`Error: …`), so it is not labelled again.
@@ -471,6 +468,7 @@ where
         "ENABLED".to_string(),
         "NEXT RUN".to_string(),
         "LAST FIRED".to_string(),
+        "WAITING".to_string(),
         "LAST OUTCOME".to_string(),
     ]];
     for a in automations {
@@ -488,10 +486,11 @@ where
                 time(a.next_run)
             },
             time(a.last_fired),
+            a.waiting.to_string(),
             outcome,
         ]);
     }
-    let widths: Vec<usize> = (0..5)
+    let widths: Vec<usize> = (0..6)
         .map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
         .collect();
     let mut out = String::new();
@@ -499,7 +498,7 @@ where
         for (cell, width) in row.iter().zip(&widths) {
             out.push_str(&format!("{cell:<width$}  "));
         }
-        out.push_str(&row[5]);
+        out.push_str(&row[6]);
         out.push('\n');
     }
     out
@@ -597,8 +596,11 @@ mod tests {
             "nope: unknown automation"
         );
         assert_eq!(
-            outcome_line("reply", &Busy),
-            "reply: busy: the key's worktree is running a turn or waiting for you"
+            outcome_line(
+                "reply",
+                &Queued("max_running runs are already running".into())
+            ),
+            "reply: queued: max_running runs are already running"
         );
     }
 
@@ -615,6 +617,7 @@ mod tests {
                 last_fired: Some(at),
                 last_outcome: Some("started".into()),
                 last_outcome_at: Some(at),
+                waiting: 0,
             },
             ipc::AutomationView {
                 name: "nightly-cleanup".into(),
@@ -625,6 +628,7 @@ mod tests {
                 last_fired: None,
                 last_outcome: None,
                 last_outcome_at: None,
+                waiting: 0,
             },
             ipc::AutomationView {
                 name: "reply".into(),
@@ -635,6 +639,7 @@ mod tests {
                 last_fired: None,
                 last_outcome: None,
                 last_outcome_at: None,
+                waiting: 2,
             },
         ];
         let table = automations_table(&views, at);
@@ -645,6 +650,8 @@ mod tests {
         assert!(lines[1].ends_with("started (Mon 2026-06-15 09:00)"));
         assert!(lines[2].starts_with("nightly-cleanup  web      no       -"));
         assert!(lines[3].starts_with("reply            web      yes      on trigger"));
+        assert!(lines[0].contains("LAST FIRED            WAITING  LAST OUTCOME"));
+        assert!(lines[3].ends_with("-                     2        -"));
         assert!(automations_table(&[], at).starts_with("no automations"));
     }
 

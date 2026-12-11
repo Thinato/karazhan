@@ -8,6 +8,7 @@ use ratatui::{
 };
 
 use crate::ipc::{AutomationView, WorktreeView};
+use crate::project_config::AgentSettings;
 use crate::scheduler::config::Automation;
 use crate::ui::grid::{fit_spans, pad, row_glyph, scroll_offset, short_folder, status_label};
 
@@ -78,6 +79,20 @@ impl AutomationsView {
             hint,
         );
     }
+}
+
+fn agent_line(agent: &AgentSettings) -> String {
+    let mut parts = Vec::new();
+    if agent.args.is_some() {
+        parts.push("own args");
+    }
+    if agent.continue_args.is_some() {
+        parts.push("own continue args");
+    }
+    if !agent.karazhan_mcp {
+        parts.push("no karazhan MCP");
+    }
+    parts.join(" · ")
 }
 
 fn rule_for<'a>(rules: &'a [Automation], name: &str) -> Option<&'a Automation> {
@@ -235,14 +250,17 @@ where
         }
         spans.push(Span::styled(next, base.fg(glyph_color)));
         lines.push(full_width(spans, base, width));
-        lines.push(full_width(
-            vec![Span::styled(
-                format!("     {}", last_line(view, &data.tz)),
-                dim,
-            )],
-            base,
-            width,
-        ));
+        let mut second = vec![Span::styled(
+            format!("     {}", last_line(view, &data.tz)),
+            dim,
+        )];
+        if view.waiting > 0 {
+            second.push(Span::styled(
+                format!(" · {} waiting", view.waiting),
+                base.fg(Color::Yellow),
+            ));
+        }
+        lines.push(full_width(second, base, width));
     }
     lines
 }
@@ -322,6 +340,25 @@ where
                 "cleanup",
                 format!("finished runs kept {} days", rule.keep_for.num_days()),
             ));
+            if let Some(agent) = &rule.agent {
+                lines.push(kv("agent", agent_line(agent)));
+            }
+            if !rule.setup {
+                lines.push(kv("setup", "skipped".to_string()));
+            }
+            if let Some(max) = rule.max_running {
+                lines.push(kv("max running", max.to_string()));
+            }
+            if view.waiting > 0 || rule.max_running.is_some() || rule.wait_for_when {
+                lines.push(kv(
+                    "waiting",
+                    format!(
+                        "{} (each kept {} h)",
+                        view.waiting,
+                        rule.wait_for.num_hours()
+                    ),
+                ));
+            }
         }
     }
     lines.push(kv(
@@ -387,6 +424,7 @@ mod tests {
             last_fired: Some(at(7, 9)),
             last_outcome: outcome.map(str::to_string),
             last_outcome_at: outcome.map(|_| at(8, 13)),
+            waiting: 0,
         }
     }
 
@@ -569,6 +607,64 @@ mod tests {
         assert!(!detail.concat().contains("catch-up"));
         assert!(detail.contains(&"run key      continues its worktree for 4 h".to_string()));
         assert_eq!(detail.last().unwrap(), "  next       on trigger");
+    }
+
+    #[test]
+    fn waiting_runs_and_agent_settings_render() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let rules = compile(&[AutomationRule {
+            name: "scout".into(),
+            project: "core".into(),
+            prompt: "scout".into(),
+            karazhan_mcp: Some(false),
+            agent_args: Some(vec!["--permission-mode".into(), "plan".into()]),
+            setup: Some(false),
+            max_running: Some(2),
+            ..Default::default()
+        }]);
+        let mut v = view(Some("manual run: queued: earlier runs are waiting"));
+        v.on_trigger = true;
+        v.waiting = 3;
+        let automations = [v];
+        let data = AutomationsData {
+            automations: &automations,
+            rules: &rules,
+            worktrees: &[],
+            compact: false,
+            tz: utc(),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(140, 20)).unwrap();
+        terminal
+            .draw(|frame| {
+                let [list, detail] =
+                    Layout::horizontal([Constraint::Length(80), Constraint::Min(0)])
+                        .areas(frame.area());
+                AutomationsView::default().render(frame, list, detail, &data);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let screen = rows.join("\n");
+        assert!(
+            rows[1].contains(
+                "└ last: Tue 13:00 manual · queued: earlier runs are waiting · 3 waiting"
+            ),
+            "{screen}"
+        );
+        for want in [
+            "agent        own args · no karazhan MCP",
+            "setup        skipped",
+            "max running  2",
+            "waiting      3 (each kept 24 h)",
+        ] {
+            assert!(screen.contains(want), "{want}\n{screen}");
+        }
     }
 
     #[test]

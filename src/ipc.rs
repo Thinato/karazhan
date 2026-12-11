@@ -53,7 +53,7 @@ use crate::worktree::model::{PrStatus, Worktree, WorktreeStatus};
 /// the handshake request and a `ProtocolMismatch` reply even when every other
 /// wire-format item has changed. Do NOT reorder these two; only append new
 /// variants after `ProtocolMismatch`.
-pub const PROTOCOL_VERSION: u32 = 22;
+pub const PROTOCOL_VERSION: u32 = 23;
 
 /// Maximum frame body size accepted by `read_frame_async` (64 MiB).
 const MAX_FRAME_LEN: u32 = 64 * 1024 * 1024;
@@ -171,6 +171,7 @@ pub struct AutomationView {
     pub last_fired: Option<DateTime<FixedOffset>>,
     pub last_outcome: Option<String>,
     pub last_outcome_at: Option<DateTime<FixedOffset>>,
+    pub waiting: u32,
 }
 
 /// Result of trying to fire an automation.
@@ -179,7 +180,8 @@ pub enum AutomationOutcome {
     Started,
     ConditionNotMet(String),
     Error(String),
-    Busy,
+    Queued(String),
+    Expired,
 }
 
 impl std::fmt::Display for AutomationOutcome {
@@ -188,10 +190,8 @@ impl std::fmt::Display for AutomationOutcome {
             Self::Started => write!(f, "started"),
             Self::ConditionNotMet(why) => write!(f, "condition not met: {why}"),
             Self::Error(why) => write!(f, "error: {why}"),
-            Self::Busy => write!(
-                f,
-                "busy: the key's worktree is running a turn or waiting for you"
-            ),
+            Self::Queued(why) => write!(f, "queued: {why}"),
+            Self::Expired => write!(f, "expired: dropped from the wait list after wait_hours"),
         }
     }
 }
@@ -773,8 +773,8 @@ mod tests {
     // ── Protocol version + frozen wire format ─────────────────────────────────
 
     #[test]
-    fn protocol_version_is_twenty_two() {
-        assert_eq!(PROTOCOL_VERSION, 22);
+    fn protocol_version_is_twenty_three() {
+        assert_eq!(PROTOCOL_VERSION, 23);
     }
 
     #[test]
@@ -801,6 +801,7 @@ mod tests {
                 last_fired: None,
                 last_outcome: Some("started".into()),
                 last_outcome_at: Some(at),
+                waiting: 3,
             }],
         });
         rt(&SupervisorMsg::AutomationRun {
@@ -809,7 +810,11 @@ mod tests {
         });
         rt(&SupervisorMsg::AutomationRun {
             name: "reply".into(),
-            outcome: AutomationOutcome::Busy,
+            outcome: AutomationOutcome::Queued("the key's worktree is busy".into()),
+        });
+        rt(&SupervisorMsg::AutomationRun {
+            name: "reply".into(),
+            outcome: AutomationOutcome::Expired,
         });
     }
 
@@ -1264,6 +1269,7 @@ mod tests {
             session_id: None,
             automation: None,
             parent: None,
+            agent: None,
         };
         let view = WorktreeView::from_worktree(&wt, "karazhan".into(), Some("summary here".into()));
         assert_eq!(view.path, wt.path);

@@ -99,6 +99,7 @@ impl WorktreeManager {
             session_id: None,
             automation: None,
             parent: None,
+            agent: None,
         };
 
         // Persist to state.
@@ -161,6 +162,7 @@ impl WorktreeManager {
             session_id: None,
             automation: None,
             parent: None,
+            agent: None,
         };
 
         // Persist to state.
@@ -220,6 +222,7 @@ impl WorktreeManager {
                 wt.session_id = persisted.session_id.clone();
                 wt.automation = persisted.automation.clone();
                 wt.parent = persisted.parent.clone();
+                wt.agent = persisted.agent.clone();
                 wt.created_at = persisted.created_at;
                 wt.updated_at = persisted.updated_at;
             }

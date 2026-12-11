@@ -50,7 +50,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "run_automation",
-            description: "Run an automation now, ignoring its schedule but still checking its `when`. Starts a new worktree when it runs; with a `key` seen within the automation's key_hours, sends a follow-up to that key's worktree instead.",
+            description: "Run an automation now, ignoring its schedule but still checking its `when`. Starts a new worktree when it runs; with a `key` seen within the automation's key_hours, sends a follow-up to that key's worktree instead. A run that cannot start yet (the key's worktree is busy, max_running is reached, or `when` fails with wait_for_when) is queued and starts on its own later.",
             schema: schema(
                 json!({
                     "name": { "type": "string", "description": "Automation name (see list_automations)." },
@@ -73,7 +73,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "update_automation",
-            description: "Change fields of an automation in the global karazhan config; other fields, comments and the rest of the file stay as they are. Pass null to drop an optional field (days, at, when, when_timeout_seconds, catch_up_minutes, keep_days, key_hours, enabled) back to its default. The daemon picks it up within 30s.",
+            description: "Change fields of an automation in the global karazhan config; other fields, comments and the rest of the file stay as they are. Pass null to drop an optional field (days, at, when, when_timeout_seconds, catch_up_minutes, keep_days, key_hours, enabled, agent_args, agent_continue_args, karazhan_mcp, setup, max_running, wait_for_when, wait_hours) back to its default. The daemon picks it up within 30s.",
             schema: schema(automation_props(), &["name"]),
             read_only: false,
             destructive: true,
@@ -108,6 +108,13 @@ fn automation_props() -> serde_json::Value {
         "keep_days": count("Days a finished worktree it started is kept; default 3."),
         "key_hours": count("Hours a run `key` keeps going to the worktree it started; default 4."),
         "enabled": { "type": ["boolean", "null"], "description": "Default true." },
+        "agent_args": strings("Replace the project's [agent] args for this automation's runs."),
+        "agent_continue_args": strings("Replace the project's [agent] continue_args for this automation's runs."),
+        "karazhan_mcp": { "type": ["boolean", "null"], "description": "false: its runs get no karazhan MCP. Default true." },
+        "setup": { "type": ["boolean", "null"], "description": "false: skip the project's setup_command. Default true." },
+        "max_running": { "type": ["integer", "null"], "minimum": 1, "description": "At most this many of its worktrees Running; more runs wait." },
+        "wait_for_when": { "type": ["boolean", "null"], "description": "A run_automation whose `when` fails waits instead of being skipped. Default false." },
+        "wait_hours": count("Hours a waiting run is kept before it expires; default 24."),
     })
 }
 
@@ -326,6 +333,9 @@ fn automations_text(views: &[AutomationView], rules: &[Automation]) -> String {
                 time(v.next_run),
                 time(v.last_fired)
             );
+            if v.waiting > 0 {
+                line += &format!("  waiting: {}", v.waiting);
+            }
             if let Some(o) = &v.last_outcome {
                 let when = r.and_then(|r| r.when.as_deref());
                 line += &format!(
@@ -359,9 +369,10 @@ fn outcome_text(
             scrub(why, when)
         )),
         AutomationOutcome::Error(why) => Err(format!("{name}: {}", scrub(why, when))),
-        AutomationOutcome::Busy => Ok(format!(
-            "{name}: not started, the worktree of this key is running a turn or waiting for you; try again later"
+        AutomationOutcome::Queued(why) => Ok(format!(
+            "{name}: queued, {why}; it starts on its own once it can, or expires after the automation's wait_hours"
         )),
+        AutomationOutcome::Expired => Ok(format!("{name}: {outcome}")),
     }
 }
 
@@ -421,8 +432,10 @@ mod tests {
                 "manual run: condition not met: `when` exited with status 6: curl: (6) Could not resolve host: ci.internal.example ({WHEN})"
             )),
             last_outcome_at: None,
+            waiting: 1,
         }];
         let text = automations_text(&views, &rules());
+        assert!(text.contains("waiting: 1"), "{text}");
         assert!(!text.contains("ci.internal.example"), "{text}");
         assert!(text.contains("gated by a `when` check"), "{text}");
         assert!(text.contains("schedule=weekdays at 09:00"), "{text}");
@@ -450,8 +463,16 @@ mod tests {
             None,
         );
         assert_eq!(err.unwrap_err(), "nope: unknown automation");
-        let busy = outcome_text("reply", &AutomationOutcome::Busy, None).unwrap();
-        assert!(busy.contains("try again later"), "{busy}");
+        let queued = outcome_text(
+            "reply",
+            &AutomationOutcome::Queued("earlier runs are waiting".into()),
+            None,
+        )
+        .unwrap();
+        assert!(
+            queued.starts_with("reply: queued, earlier runs are waiting"),
+            "{queued}"
+        );
     }
 
     #[test]

@@ -2248,6 +2248,7 @@ mod tests {
             last_fired: None,
             last_outcome: None,
             last_outcome_at: None,
+            waiting: 0,
         }];
 
         app.handle_automations_key(KeyCode::Char('x')).await;
@@ -3013,6 +3014,7 @@ mod tests {
             last_fired: None,
             last_outcome: None,
             last_outcome_at: None,
+            waiting: 0,
         }];
         app.set_tab(Tab::Automations);
         (app, rx)
