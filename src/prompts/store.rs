@@ -221,6 +221,21 @@ mod tests {
             .expect("feedback-triage.md parses");
         assert!(triage.body.contains("Never add the `ready` label"));
         assert!(triage.body.contains("karazhan feedback mark"));
+        assert!(triage.body.contains("--body-file target/karazhan-prompts/"));
+
+        let fix = prompts
+            .iter()
+            .find(|p| p.slug == "feedback-fix")
+            .expect("feedback-fix.md parses");
+        for rule in [
+            "One PR per run. Never merge.",
+            "Never merge a PR, enable auto-merge",
+            "Never talk to the running karazhan daemon.",
+            "picked up by fix-feedback",
+            "--body-file target/karazhan-prompts/",
+        ] {
+            assert!(fix.body.contains(rule), "feedback-fix.md lost: {rule}");
+        }
     }
 
     #[test]
