@@ -51,7 +51,7 @@ The top bar is a row of tabs, each with a live count: **Worktrees · Running · 
 - **Worktrees** — the worktree list (70 columns wide by default) beside the selected worktree's terminal. Navigate with `j`/`k`, fire commands at the selection, watch status change live. `z` folds or unfolds the selected project (a folded project is one `▸ name … n` line), or, on a worktree with children, just its children.
 - **Running** / **CI failing** — the same list, showing only worktrees whose agent is running, or whose CI is failing.
 - **Needs you** — what is waiting on you, in three groups: **Review** (the agent or an automation finished, or the PR has unresolved comments), **CI failing**, and **Waiting for input** (a terminal rang the bell). Each row says why, newest first; a worktree whose agent is running is left out. `⏎` attaches its terminal, `p` / `i` / `o` address comments / fix CI / open the PR, and `x` dismisses the item until that worktree changes.
-- **Automations** — every `[[automations]]` entry with its project, schedule and next run, and a dim line with the last run (when, manual or scheduled, outcome). The right pane shows the selected automation's settings (prompt, days and times, catch-up, cleanup, and whether a `when` check gates it; the check's command is never shown) and the worktrees it started. `r` runs it now and shows the outcome in the footer, `⏎` opens its latest run in the Worktrees tab, `e` opens the global config in `$EDITOR` (the daemon applies changes within 30 seconds).
+- **Automations** — every `[[automations]]` entry with its project, schedule and next run, and a dim line with the last run (when, manual or scheduled, outcome). The right pane shows the selected automation's settings (prompt, days and times, catch-up, cleanup, and whether a `when` check gates it; the check's command is never shown) and the worktrees it started. `r` runs it now and shows the outcome in the footer, `⏎` opens its latest run in the Worktrees tab, `x` enables or disables it in the global config (keeping the file's comments; the daemon applies it within 30 seconds), `e` opens the global config in `$EDITOR` (the daemon applies changes within 30 seconds).
 - **Library** — browse and manage your prompts, with a preview of the selected prompt file on the right. Hit `Enter` on a prompt to spawn a worktree that runs it.
 
 The footer shows the mode (`NAV` for the list, `TERM` for the terminal), the current tab's key hints and status messages. Each worktree is one row:
@@ -414,14 +414,19 @@ The last fired time and outcome of each automation are kept in
 #### From the command line
 
 ```bash
-karazhan automations             # table: name, project, enabled, next run, last fired, last outcome
-karazhan automations run scout   # fire `scout` now; prints "scout: started"
+karazhan automations                # table: name, project, enabled, next run, last fired, last outcome
+karazhan automations run scout      # fire `scout` now; prints "scout: started"
+karazhan automations disable scout  # set `enabled = false` in the global config
+karazhan automations enable scout   # set it back to `enabled = true`
 ```
 
 NEXT RUN is the next scheduled time, or a past one that can still fire (inside
-its catch-up window and waiting on `when`). Both commands start the daemon if
-it isn't running, like the TUI does. `run` ignores
-the schedule, the catch-up window and `enabled`, but still checks `when`. It
+its catch-up window and waiting on `when`). The table and `run` start the
+daemon if it isn't running, like the TUI does. `enable` and `disable` only edit
+the config, keeping its comments and layout (the daemon applies the change
+within 30 seconds); an unknown name lists the configured ones. `run` ignores
+the schedule, the catch-up window and `enabled` (a disabled automation still
+runs by hand), but still checks `when`. It
 exits non-zero when nothing started (condition not met, unknown name, or an
 error). A manual run records its outcome as `manual run: …` but leaves the
 last fired time alone, so it never takes the place of the next scheduled run.

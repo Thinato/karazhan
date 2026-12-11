@@ -1435,6 +1435,7 @@ impl App {
                 }
             }
             KeyCode::Enter => self.open_latest_run(),
+            KeyCode::Char('x') => self.toggle_automation(),
             KeyCode::Char('e') => match Config::config_path() {
                 Some(path) => self.pending_edit = Some(path),
                 None => self.set_status("no config path: set $HOME or $XDG_CONFIG_HOME"),
@@ -1443,6 +1444,25 @@ impl App {
             KeyCode::Char('Q') => self.execute_command(CommandId::StopDaemon).await,
             KeyCode::Char('q') => self.execute_command(CommandId::Quit).await,
             _ => {}
+        }
+    }
+
+    fn toggle_automation(&mut self) {
+        let Some(a) = self.automations.get(self.automations_view.selected) else {
+            return;
+        };
+        let Some(path) = self.config_path.clone() else {
+            return self.set_status("no config path: set $HOME or $XDG_CONFIG_HOME");
+        };
+        let name = a.name.clone();
+        let enabled = !crate::ui::automations::is_enabled(&self.rules, a);
+        match crate::mcp::set_enabled(&path, &name, enabled) {
+            Ok(msg) => {
+                self.rules_stamp = None;
+                self.refresh_rules();
+                self.set_status(msg);
+            }
+            Err(why) => self.set_status(format!("{name}: {why}")),
         }
     }
 
@@ -2200,6 +2220,45 @@ mod tests {
         assert_eq!(
             app.status_message, None,
             "the daemon reports it, not the TUI"
+        );
+    }
+
+    #[tokio::test]
+    async fn x_toggles_the_selected_automation_in_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let config = "# mine\n[[automations]]\nname = \"scout\"\nproject = \"p\"\nprompt = \"x\"\nat = [\"09:00\"]\n";
+        std::fs::write(&path, config).unwrap();
+        let (client, _rx) = SupervisorClient::test_pair();
+        let (_tx, event_rx) = mpsc::channel(1);
+        let mut app = App::new(event_rx, Config::default(), Some(path.clone()), client);
+        app.tab = Tab::Automations;
+        app.automations = vec![crate::ipc::AutomationView {
+            name: "scout".into(),
+            project: "p".into(),
+            enabled: true,
+            next_run: None,
+            last_fired: None,
+            last_outcome: None,
+            last_outcome_at: None,
+        }];
+
+        app.handle_automations_key(KeyCode::Char('x')).await;
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{config}enabled = false\n")
+        );
+        assert!(!app.rules[0].enabled, "rules refresh right after the write");
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("scout disabled — the daemon applies it within 30s")
+        );
+
+        app.handle_automations_key(KeyCode::Char('x')).await;
+        assert!(app.rules[0].enabled);
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("scout enabled — the daemon applies it within 30s")
         );
     }
 

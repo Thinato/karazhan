@@ -84,6 +84,22 @@ fn rule_for<'a>(rules: &'a [Automation], name: &str) -> Option<&'a Automation> {
     rules.iter().find(|r| r.name == name)
 }
 
+/// DISCLAIMER: the config's `enabled` wins over the daemon's, which lags a toggle by up
+/// to one 30s reload.
+pub fn is_enabled(rules: &[Automation], view: &AutomationView) -> bool {
+    rule_for(rules, &view.name).map_or(view.enabled, |r| r.enabled)
+}
+
+fn next_run<Tz: TimeZone>(data: &AutomationsData<Tz>, view: &AutomationView) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    match view.next_run {
+        Some(t) if is_enabled(data.rules, view) => when(t, &data.tz),
+        _ => "off".to_string(),
+    }
+}
+
 pub fn days_short(days: &[Weekday]) -> String {
     use Weekday::*;
     match days {
@@ -178,11 +194,8 @@ where
         let schedule = rule_for(data.rules, &view.name)
             .map(|r| format!("{} {}", days_short(&r.days), times(&r.at)))
             .unwrap_or_default();
-        let next = match view.next_run {
-            Some(t) => when(t, &data.tz),
-            None => "off".to_string(),
-        };
-        let glyph_color = if view.enabled {
+        let next = next_run(data, view);
+        let glyph_color = if is_enabled(data.rules, view) {
             Color::Cyan
         } else {
             Color::DarkGray
@@ -247,7 +260,7 @@ where
             Span::raw(value),
         ])
     };
-    let (state, color) = if view.enabled {
+    let (state, color) = if is_enabled(data.rules, view) {
         ("enabled", Color::Green)
     } else {
         ("disabled", Color::DarkGray)
@@ -332,11 +345,7 @@ where
             Span::styled(status_label(&wt.status), Style::default().fg(color)),
         ]));
     }
-    lines.push(kv(
-        "  next",
-        view.next_run
-            .map_or_else(|| "off".to_string(), |t| when(t, &data.tz)),
-    ));
+    lines.push(kv("  next", next_run(data, view)));
     lines
 }
 
@@ -516,5 +525,25 @@ mod tests {
             text(&list_lines(&compact, 0, 31)[0]),
             "› ⏱ scout            Wed 09:00 "
         );
+    }
+
+    #[test]
+    fn a_toggle_in_the_config_shows_before_the_daemon_reloads() {
+        let mut disabled = rule(&[], None);
+        disabled.enabled = false;
+        let rules = vec![disabled];
+        let automations = [view(None)];
+        let data = AutomationsData {
+            automations: &automations,
+            rules: &rules,
+            worktrees: &[],
+            compact: false,
+            tz: utc(),
+        };
+        let row = text(&list_lines(&data, 0, 70)[0]);
+        assert!(row.trim_end().ends_with(" off"), "{row}");
+        let detail = detail_lines(&data, &automations[0]);
+        assert_eq!(text(&detail[0]), "⏱ scout  disabled");
+        assert_eq!(text(detail.last().unwrap()), "  next       off");
     }
 }

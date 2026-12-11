@@ -62,7 +62,7 @@ struct Args {
 
 #[derive(clap::Subcommand, Debug)]
 enum Command {
-    /// List scheduled automations, or run one now (starts the daemon if needed)
+    /// List scheduled automations, run one now, or enable/disable one
     Automations {
         #[command(subcommand)]
         action: Option<AutomationsAction>,
@@ -96,6 +96,10 @@ enum FeedbackAction {
 enum AutomationsAction {
     /// Run an automation now, ignoring its schedule but still checking `when`
     Run { name: String },
+    /// Set `enabled = true` on an automation in the global config
+    Enable { name: String },
+    /// Set `enabled = false` on an automation in the global config
+    Disable { name: String },
 }
 
 /// RAII guard that owns terminal raw mode + alternate screen.
@@ -182,7 +186,17 @@ fn main() -> Result<()> {
     let args = Args::parse();
     match args.command {
         Some(Command::Automations { action }) => {
-            return client::automations(action.map(|AutomationsAction::Run { name }| name));
+            let (name, enabled) = match action {
+                None => return client::automations(None),
+                Some(AutomationsAction::Run { name }) => return client::automations(Some(name)),
+                Some(AutomationsAction::Enable { name }) => (name, true),
+                Some(AutomationsAction::Disable { name }) => (name, false),
+            };
+            let path = Config::config_path()
+                .ok_or_else(|| anyhow::anyhow!("neither XDG_CONFIG_HOME nor HOME is set"))?;
+            let msg = mcp::set_enabled(&path, &name, enabled).map_err(anyhow::Error::msg)?;
+            println!("{msg}");
+            return Ok(());
         }
         Some(Command::Mcp) => return mcp::run(),
         Some(Command::Feedback { all, json, action }) => {

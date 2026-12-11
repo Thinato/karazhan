@@ -5,7 +5,7 @@ tags: [scheduler, daemon, config, mcp]
 # Automation config hot reload
 
 ## Context
-Changing `scheduler::spawn` / `reload` / `rules` (`src/scheduler/mod.rs`), `config::compile` / `compile_strict` / `parse_strict` (`src/scheduler/config.rs`), `Shared::automations`, or the MCP config edits (`src/mcp/edit.rs`).
+Changing `scheduler::spawn` / `reload` / `rules` (`src/scheduler/mod.rs`), `config::compile` / `compile_strict` / `parse_strict` (`src/scheduler/config.rs`), `Shared::automations`, or the config edits in `src/mcp/edit.rs` (the MCP tools, plus `set_enabled` behind the TUI's `x` and `karazhan automations enable|disable`).
 
 ## Rule
 - `Shared::automations` is a `std::sync::RwLock<Vec<Automation>>`. Read it only through `scheduler::rules`, which clones, so no guard lives across an `.await` (`fire` awaits with an `&Automation`).
@@ -22,4 +22,4 @@ Changing `scheduler::spawn` / `reload` / `rules` (`src/scheduler/mod.rs`), `conf
 ## How to apply
 - A new `[[automations]]` key goes in `AutomationRule`, `edit::FIELDS` and the MCP `automation_props`.
 - Removing an entry with `toml_edit` also removes the comment lines right above its `[[automations]]` header: they belong to that table's decor. The `remove_automation` description says so.
-- Tests: `daemon::tests::config_reload_swaps_valid_automations_and_keeps_them_on_a_bad_edit`, `mcp::edit::tests::*`, `mcp::tests::automation_edits_write_the_config_and_never_echo_when`.
+- Tests: `daemon::tests::config_reload_swaps_valid_automations_and_keeps_them_on_a_bad_edit`, `mcp::edit::tests::*`, `app::tests::x_toggles_the_selected_automation_in_the_config`, `mcp::tests::automation_edits_write_the_config_and_never_echo_when`.

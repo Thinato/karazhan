@@ -68,8 +68,19 @@ fn position(aot: &ArrayOfTables, name: &str) -> Option<usize> {
         .position(|t| t.get("name").and_then(Item::as_str).map(str::trim) == Some(name))
 }
 
-fn not_found(name: &str) -> String {
-    format!("no automation named `{name}` in the config")
+fn not_found(name: &str, aot: Option<&ArrayOfTables>) -> String {
+    let names: Vec<&str> = aot
+        .into_iter()
+        .flat_map(ArrayOfTables::iter)
+        .filter_map(|t| t.get("name").and_then(Item::as_str))
+        .collect();
+    match names.as_slice() {
+        [] => format!("no automation named `{name}` in the config"),
+        _ => format!(
+            "no automation named `{name}` in the config (have: {})",
+            names.join(", ")
+        ),
+    }
 }
 
 pub fn apply(text: &str, op: Op) -> Result<(String, Option<Automation>), String> {
@@ -83,7 +94,7 @@ pub fn apply(text: &str, op: Op) -> Result<(String, Option<Automation>), String>
     let aot = match doc.get_mut("automations") {
         None => {
             return Err(match op {
-                Op::Update(name, _) | Op::Remove(name) => not_found(name),
+                Op::Update(name, _) | Op::Remove(name) => not_found(name, None),
                 Op::Add(_) => unreachable!("inserted above"),
             })
         }
@@ -121,7 +132,7 @@ pub fn apply(text: &str, op: Op) -> Result<(String, Option<Automation>), String>
             Some(name)
         }
         Op::Update(name, args) => {
-            let i = position(aot, name).ok_or_else(|| not_found(name))?;
+            let i = position(aot, name).ok_or_else(|| not_found(name, Some(&*aot)))?;
             let table = aot.get_mut(i).expect("position is in range");
             for (key, json) in args.iter().filter(|(k, _)| *k != "name") {
                 let (kind, required) = field(key)?;
@@ -141,7 +152,7 @@ pub fn apply(text: &str, op: Op) -> Result<(String, Option<Automation>), String>
             Some(name.to_string())
         }
         Op::Remove(name) => {
-            let i = position(aot, name).ok_or_else(|| not_found(name))?;
+            let i = position(aot, name).ok_or_else(|| not_found(name, Some(&*aot)))?;
             aot.remove(i);
             None
         }
@@ -150,6 +161,19 @@ pub fn apply(text: &str, op: Op) -> Result<(String, Option<Automation>), String>
     let rules = parse_strict(&text).map_err(|why| format!("not saved: {why}"))?;
     let edited = name.and_then(|n| rules.into_iter().find(|a| a.name == n));
     Ok((text, edited))
+}
+
+pub fn set_enabled(path: &Path, name: &str, enabled: bool) -> Result<String, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let args = Args::from_iter([("enabled".to_string(), Value::Bool(enabled))]);
+    let (text, _) = apply(&text, Op::Update(name, &args))?;
+    write_atomic(path, &text)?;
+    let state = if enabled { "enabled" } else { "disabled" };
+    Ok(format!("{name} {state} — the daemon applies it within 30s"))
 }
 
 /// DISCLAIMER: writes through a symlink (dotfile managers link the config)
@@ -317,6 +341,29 @@ at = ["16:00"]
         assert!(apply(inline, Op::Remove("a"))
             .unwrap_err()
             .contains("edit it by hand"));
+    }
+
+    #[test]
+    fn set_enabled_flips_only_that_key_and_names_the_automations_on_a_typo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, CONFIG).unwrap();
+
+        let msg = set_enabled(&path, "report", false).unwrap();
+        assert_eq!(msg, "report disabled — the daemon applies it within 30s");
+        let disabled = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(disabled, format!("{CONFIG}enabled = false\n"));
+
+        set_enabled(&path, "report", true).unwrap();
+        let enabled = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(enabled, format!("{CONFIG}enabled = true\n"));
+
+        let err = set_enabled(&path, "nope", false).unwrap_err();
+        assert_eq!(
+            err,
+            "no automation named `nope` in the config (have: scout, report)"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), enabled);
     }
 
     #[test]
