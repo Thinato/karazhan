@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_WHEN_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_CATCH_UP_MINUTES: u64 = 120;
 pub const DEFAULT_KEEP_DAYS: u64 = 3;
+pub const DEFAULT_KEY_HOURS: u64 = 4;
 
 const ALL_DAYS: [Weekday; 7] = [
     Weekday::Mon,
@@ -36,6 +37,7 @@ pub struct AutomationRule {
     pub when_timeout_seconds: Option<u64>,
     pub catch_up_minutes: Option<u64>,
     pub keep_days: Option<u64>,
+    pub key_hours: Option<u64>,
     pub enabled: Option<bool>,
 }
 
@@ -53,6 +55,13 @@ pub struct Automation {
     pub catch_up: TimeDelta,
     /// How long a finished worktree it started is kept (`keep_days`).
     pub keep_for: TimeDelta,
+    pub key_for: TimeDelta,
+}
+
+impl Automation {
+    pub fn on_trigger(&self) -> bool {
+        self.at.is_empty()
+    }
 }
 
 /// Validate raw `[[automations]]` entries, dropping invalid ones with a
@@ -115,7 +124,10 @@ fn validate(rule: &AutomationRule) -> Result<Automation, String> {
             return Err(format!("has no `{field}`"));
         }
     }
-    let days = if rule.days.is_empty() {
+    let on_trigger = rule.days.is_empty() && rule.at.is_empty();
+    let days = if on_trigger {
+        Vec::new()
+    } else if rule.days.is_empty() {
         ALL_DAYS.to_vec()
     } else {
         rule.days
@@ -126,8 +138,8 @@ fn validate(rule: &AutomationRule) -> Result<Automation, String> {
             })
             .collect::<Result<_, _>>()?
     };
-    if rule.at.is_empty() {
-        return Err("has no `at` time".to_string());
+    if rule.at.is_empty() && !on_trigger {
+        return Err("has `days` but no `at` time".to_string());
     }
     let at = rule
         .at
@@ -146,6 +158,10 @@ fn validate(rule: &AutomationRule) -> Result<Automation, String> {
         .ok()
         .and_then(TimeDelta::try_days)
         .unwrap_or(TimeDelta::MAX);
+    let key_for = i64::try_from(rule.key_hours.unwrap_or(DEFAULT_KEY_HOURS))
+        .ok()
+        .and_then(TimeDelta::try_hours)
+        .unwrap_or(TimeDelta::MAX);
     Ok(Automation {
         name: rule.name.trim().to_string(),
         enabled: rule.enabled.unwrap_or(true),
@@ -160,6 +176,7 @@ fn validate(rule: &AutomationRule) -> Result<Automation, String> {
         ),
         catch_up,
         keep_for,
+        key_for,
     })
 }
 
@@ -185,7 +202,31 @@ mod tests {
         assert_eq!(a.when_timeout, Duration::from_secs(10));
         assert_eq!(a.catch_up, TimeDelta::minutes(120));
         assert_eq!(a.keep_for, TimeDelta::days(3));
+        assert_eq!(a.key_for, TimeDelta::hours(4));
         assert!(a.when.is_none());
+        assert!(!a.on_trigger());
+    }
+
+    #[test]
+    fn no_days_and_no_at_is_trigger_only() {
+        let mut r = rule("listener");
+        r.at.clear();
+        r.key_hours = Some(1);
+        let a = &compile(&[r])[0];
+        assert!(a.on_trigger());
+        assert!(a.days.is_empty());
+        assert_eq!(a.key_for, TimeDelta::hours(1));
+    }
+
+    #[test]
+    fn days_without_at_is_an_error() {
+        let mut r = rule("half");
+        r.at.clear();
+        r.days = vec!["mon".to_string()];
+        assert_eq!(
+            compile_strict(&[r]).unwrap_err(),
+            "automation `half` has `days` but no `at` time"
+        );
     }
 
     #[test]
@@ -214,6 +255,7 @@ mod tests {
         bad_time.at = vec!["25:00".to_string()];
         let mut no_at = rule("c");
         no_at.at.clear();
+        no_at.days = vec!["mon".to_string()];
         let mut no_project = rule("d");
         no_project.project.clear();
         let mut no_prompt = rule("e");

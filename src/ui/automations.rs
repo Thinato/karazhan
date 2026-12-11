@@ -95,9 +95,17 @@ where
     Tz::Offset: std::fmt::Display,
 {
     match view.next_run {
+        _ if view.on_trigger => "on trigger".to_string(),
         Some(t) if is_enabled(data.rules, view) => when(t, &data.tz),
         _ => "off".to_string(),
     }
+}
+
+fn schedule(rule: &Automation, days: fn(&[Weekday]) -> String, sep: &str) -> String {
+    if rule.on_trigger() {
+        return "on trigger".to_string();
+    }
+    format!("{}{sep}{}", days(&rule.days), times(&rule.at))
 }
 
 pub fn days_short(days: &[Weekday]) -> String {
@@ -192,7 +200,7 @@ where
             Color::DarkGray
         });
         let schedule = rule_for(data.rules, &view.name)
-            .map(|r| format!("{} {}", days_short(&r.days), times(&r.at)))
+            .map(|r| schedule(r, days_short, " "))
             .unwrap_or_default();
         let next = next_run(data, view);
         let glyph_color = if is_enabled(data.rules, view) {
@@ -288,10 +296,7 @@ where
                 "prompt",
                 format!("{}  (.karazhan/prompts/{}.md)", rule.prompt, rule.prompt),
             ));
-            lines.push(kv(
-                "schedule",
-                format!("{} at {}", days_long(&rule.days), times(&rule.at)),
-            ));
+            lines.push(kv("schedule", schedule(rule, days_long, " at ")));
             lines.push(kv(
                 "runs only if",
                 match rule.when {
@@ -302,10 +307,17 @@ where
                     None => "always".to_string(),
                 },
             ));
-            lines.push(kv(
-                "catch-up",
-                format!("{} min after a missed slot", rule.catch_up.num_minutes()),
-            ));
+            lines.push(if rule.on_trigger() {
+                kv(
+                    "run key",
+                    format!("continues its worktree for {} h", rule.key_for.num_hours()),
+                )
+            } else {
+                kv(
+                    "catch-up",
+                    format!("{} min after a missed slot", rule.catch_up.num_minutes()),
+                )
+            });
             lines.push(kv(
                 "cleanup",
                 format!("finished runs kept {} days", rule.keep_for.num_days()),
@@ -370,6 +382,7 @@ mod tests {
             name: "scout".into(),
             project: "core".into(),
             enabled: true,
+            on_trigger: false,
             next_run: Some(at(9, 9)),
             last_fired: Some(at(7, 9)),
             last_outcome: outcome.map(str::to_string),
@@ -525,6 +538,37 @@ mod tests {
             text(&list_lines(&compact, 0, 31)[0]),
             "› ⏱ scout            Wed 09:00 "
         );
+    }
+
+    #[test]
+    fn a_trigger_only_automation_shows_on_trigger() {
+        let mut r = rule(&[], None);
+        r.at.clear();
+        r.days.clear();
+        let rules = vec![r];
+        let mut v = view(None);
+        v.on_trigger = true;
+        v.next_run = None;
+        let automations = [v];
+        let data = AutomationsData {
+            automations: &automations,
+            rules: &rules,
+            worktrees: &[],
+            compact: false,
+            tz: utc(),
+        };
+        assert_eq!(
+            text(&list_lines(&data, 0, 70)[0]).trim_end(),
+            "› ⏱ scout            core      on trigger            on trigger"
+        );
+        let detail: Vec<String> = detail_lines(&data, &automations[0])
+            .iter()
+            .map(text)
+            .collect();
+        assert!(detail.contains(&"schedule     on trigger".to_string()));
+        assert!(!detail.concat().contains("catch-up"));
+        assert!(detail.contains(&"run key      continues its worktree for 4 h".to_string()));
+        assert_eq!(detail.last().unwrap(), "  next       on trigger");
     }
 
     #[test]

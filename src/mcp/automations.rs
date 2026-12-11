@@ -9,6 +9,7 @@ use super::tools::{
 use crate::ipc::{AutomationOutcome, AutomationView};
 use crate::prompts::store::PromptStore;
 use crate::scheduler::config::Automation;
+use crate::scheduler::trigger::Trigger;
 use crate::ui::automations::{days_short, times};
 use crate::worktree::WorktreeStatus;
 
@@ -41,7 +42,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "list_automations",
-            description: "List the scheduled automations: project, prompt, schedule, whether a `when` check gates it, next run, last fired and last outcome.",
+            description: "List the automations: project, prompt, schedule (or on trigger), whether a `when` check gates it, next run, last fired and last outcome.",
             schema: schema(json!({}), &[]),
             read_only: true,
             destructive: false,
@@ -49,9 +50,13 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "run_automation",
-            description: "Run an automation now, ignoring its schedule but still checking its `when`. Starts a new worktree when it runs.",
+            description: "Run an automation now, ignoring its schedule but still checking its `when`. Starts a new worktree when it runs; with a `key` seen within the automation's key_hours, sends a follow-up to that key's worktree instead.",
             schema: schema(
-                json!({ "name": { "type": "string", "description": "Automation name (see list_automations)." } }),
+                json!({
+                    "name": { "type": "string", "description": "Automation name (see list_automations)." },
+                    "input": { "type": "string", "description": "Text appended to the prompt as data, at most 64 KiB. Never shown back." },
+                    "key": { "type": "string", "description": "Conversation key: runs with the same key continue the same worktree." },
+                }),
                 &["name"],
             ),
             read_only: false,
@@ -61,14 +66,14 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "add_automation",
             description: "Add an [[automations]] entry to the global karazhan config. The daemon picks it up within 30s.",
-            schema: schema(automation_props(), &["name", "project", "prompt", "at"]),
+            schema: schema(automation_props(), &["name", "project", "prompt"]),
             read_only: false,
             destructive: false,
             call: add_automation,
         },
         Tool {
             name: "update_automation",
-            description: "Change fields of an automation in the global karazhan config; other fields, comments and the rest of the file stay as they are. Pass null to drop an optional field (days, when, when_timeout_seconds, catch_up_minutes, keep_days, enabled) back to its default. The daemon picks it up within 30s.",
+            description: "Change fields of an automation in the global karazhan config; other fields, comments and the rest of the file stay as they are. Pass null to drop an optional field (days, at, when, when_timeout_seconds, catch_up_minutes, keep_days, key_hours, enabled) back to its default. The daemon picks it up within 30s.",
             schema: schema(automation_props(), &["name"]),
             read_only: false,
             destructive: true,
@@ -96,11 +101,12 @@ fn automation_props() -> serde_json::Value {
         "project": { "type": "string", "description": "Project name (see list_projects)." },
         "prompt": { "type": "string", "description": "Prompt slug in the project's library (see list_prompts)." },
         "days": strings("Weekdays such as [\"mon\", \"fri\"]; default every day."),
-        "at": strings("Local times HH:MM, at least one."),
+        "at": strings("Local times HH:MM. Leave out, with days, for an automation that only runs on run_automation."),
         "when": { "type": ["string", "null"], "description": "Shell check run in the project root before firing; exit 0 = go. Never shown back." },
         "when_timeout_seconds": count("Timeout of the `when` check; default 10."),
         "catch_up_minutes": count("How late a missed time may still fire; default 120."),
         "keep_days": count("Days a finished worktree it started is kept; default 3."),
+        "key_hours": count("Hours a run `key` keeps going to the worktree it started; default 4."),
         "enabled": { "type": ["boolean", "null"], "description": "Default true." },
     })
 }
@@ -115,12 +121,16 @@ fn config_rules(ctx: &Ctx) -> Vec<Automation> {
 }
 
 fn describe(r: &Automation) -> String {
-    let mut line = format!(
-        " prompt={} schedule={} at {}",
-        r.prompt,
-        days_short(&r.days),
-        times(&r.at)
-    );
+    let mut line = if r.on_trigger() {
+        format!(" prompt={} schedule=on trigger", r.prompt)
+    } else {
+        format!(
+            " prompt={} schedule={} at {}",
+            r.prompt,
+            days_short(&r.days),
+            times(&r.at)
+        )
+    };
     if r.when.is_some() {
         line += " gated by a `when` check";
     }
@@ -349,6 +359,9 @@ fn outcome_text(
             scrub(why, when)
         )),
         AutomationOutcome::Error(why) => Err(format!("{name}: {}", scrub(why, when))),
+        AutomationOutcome::Busy => Ok(format!(
+            "{name}: not started, the worktree of this key is running a turn or waiting for you; try again later"
+        )),
     }
 }
 
@@ -356,7 +369,15 @@ fn run_automation(ctx: &mut Ctx, args: &Args) -> Result<String, ToolError> {
     let name = str_arg(args, "name")?
         .filter(|n| !n.trim().is_empty())
         .ok_or("`name` is required")?;
-    let outcome = ctx.daemon.run_automation(name).map_err(daemon_error)?;
+    let trigger = Trigger {
+        input: str_arg(args, "input")?.map(str::to_string),
+        key: str_arg(args, "key")?.map(str::to_string),
+    };
+    trigger.check()?;
+    let outcome = ctx
+        .daemon
+        .run_automation(name, trigger)
+        .map_err(daemon_error)?;
     let rules = config_rules(ctx);
     let when = rule(&rules, name).and_then(|r| r.when.as_deref());
     Ok(outcome_text(name, &outcome, when)?)
@@ -393,6 +414,7 @@ mod tests {
             name: "scout".into(),
             project: "core".into(),
             enabled: true,
+            on_trigger: false,
             next_run: None,
             last_fired: None,
             last_outcome: Some(format!(
@@ -428,6 +450,20 @@ mod tests {
             None,
         );
         assert_eq!(err.unwrap_err(), "nope: unknown automation");
+        let busy = outcome_text("reply", &AutomationOutcome::Busy, None).unwrap();
+        assert!(busy.contains("try again later"), "{busy}");
+    }
+
+    #[test]
+    fn a_trigger_only_rule_is_described_as_on_trigger() {
+        let raw = crate::scheduler::config::AutomationRule {
+            name: "reply".into(),
+            project: "core".into(),
+            prompt: "draft".into(),
+            ..Default::default()
+        };
+        let r = &crate::scheduler::config::compile(&[raw])[0];
+        assert_eq!(describe(r), " prompt=draft schedule=on trigger");
     }
 
     #[test]

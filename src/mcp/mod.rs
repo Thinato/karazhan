@@ -203,8 +203,15 @@ mod tests {
         fn automations(&mut self) -> Result<Vec<crate::ipc::AutomationView>> {
             Ok(Vec::new())
         }
-        fn run_automation(&mut self, name: &str) -> Result<crate::ipc::AutomationOutcome> {
-            self.sent.lock().unwrap().push(format!("run {name}"));
+        fn run_automation(
+            &mut self,
+            name: &str,
+            trigger: crate::scheduler::trigger::Trigger,
+        ) -> Result<crate::ipc::AutomationOutcome> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push(format!("run {name} {trigger:?}"));
             Ok(crate::ipc::AutomationOutcome::Started)
         }
     }
@@ -613,6 +620,29 @@ mod tests {
         assert!(err && text.contains("must be a string"), "{text}");
         let (err, text) = tool(&mut c, "run_automation", json!({"name": "scout"}));
         assert!(!err && text.contains("scout: started"), "{text}");
+    }
+
+    #[test]
+    fn run_automation_passes_input_and_key_and_caps_the_input() {
+        let (mut c, sent) = ctx(None);
+        let (err, text) = tool(
+            &mut c,
+            "run_automation",
+            json!({"name": "reply", "input": "secret-msg", "key": "t1"}),
+        );
+        assert!(!err && text.contains("reply: started"), "{text}");
+        assert!(!text.contains("secret-msg"), "{text}");
+        let big = "a".repeat(crate::scheduler::trigger::MAX_INPUT + 1);
+        let (err, text) = tool(
+            &mut c,
+            "run_automation",
+            json!({"name": "reply", "input": big}),
+        );
+        assert!(err && text.contains("64 KiB"), "{text}");
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [r#"run reply Trigger { input: Some("secret-msg"), key: Some("t1") }"#]
+        );
     }
 
     #[test]

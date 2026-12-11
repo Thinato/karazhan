@@ -1251,8 +1251,10 @@ async fn conn_loop(
                     let reply = SupervisorMsg::Automations { automations };
                     ipc::write_frame_async(write_half, &reply).await?;
                 }
-                Some(ClientMsg::RunAutomation { name }) => {
-                    let outcome = scheduler::run_now(shared, &name, chrono::Local::now()).await;
+                Some(ClientMsg::RunAutomation { name, input, key }) => {
+                    let trigger = scheduler::trigger::Trigger { input, key };
+                    let outcome =
+                        scheduler::run_now(shared, &name, &trigger, chrono::Local::now()).await;
                     let reply = SupervisorMsg::AutomationRun { name, outcome };
                     ipc::write_frame_async(write_half, &reply).await?;
                 }
@@ -1420,6 +1422,33 @@ async fn run_prompt(shared: Arc<Shared>, worktree_path: PathBuf, prompt: String)
             }
         }
     });
+}
+
+pub(crate) async fn follow_up_target(shared: &Shared, path: &Path) -> scheduler::trigger::Target {
+    use scheduler::trigger::Target;
+    let reg = shared.registry.lock().await;
+    let claude_busy = reg.interactive.get(path).is_some_and(|c| {
+        shared.pty.foreground(path, c.slot) == Some(c.pgrp)
+            && (c.waiting || !shared.pty.bracketed_paste(path, c.slot))
+    });
+    match reg.worktrees.get(path).map(|v| &v.status) {
+        None | Some(WorktreeStatus::Deleting) => Target::Gone,
+        Some(WorktreeStatus::Running) => Target::Busy,
+        Some(_) if claude_busy => Target::Busy,
+        Some(_) => Target::Ready,
+    }
+}
+
+pub(crate) async fn send_follow_up(shared: &Arc<Shared>, path: PathBuf, prompt: String) {
+    shared
+        .set_status(
+            &path,
+            WorktreeStatus::Running,
+            Some("follow-up".to_string()),
+            None,
+        )
+        .await;
+    run_continue_session(Arc::clone(shared), path, prompt);
 }
 
 /// Continue the most recent session (auto-continue on merge) — mirrors
@@ -1854,7 +1883,7 @@ pub(crate) async fn new_worktree(
     automation: Option<String>,
     name: Option<String>,
     parent: Option<PathBuf>,
-) {
+) -> Option<PathBuf> {
     // Resolve the target project's base dir + worktree settings up-front (clone
     // what we need so we don't hold the projects lock across git/state I/O).
     let resolved: Option<(PathBuf, PathBuf, WorktreeSettings, Option<AgentConfig>)> = {
@@ -1871,7 +1900,7 @@ pub(crate) async fn new_worktree(
     };
     let Some((root, base, project_worktree, interactive_agent)) = resolved else {
         shared.error(None, format!("unknown project: {project}"));
-        return;
+        return None;
     };
 
     // Resolve the effective setup command + timeout (project over global over
@@ -1892,7 +1921,7 @@ pub(crate) async fn new_worktree(
             None,
             format!("cannot create worktrees dir {}: {e}", dir.display()),
         );
-        return;
+        return None;
     }
 
     // Create the detached worktree using a fresh manager bound to this project's
@@ -1902,7 +1931,7 @@ pub(crate) async fn new_worktree(
         Ok(wt) => wt,
         Err(e) => {
             shared.error(None, format!("create detached worktree failed: {e}"));
-            return;
+            return None;
         }
     };
     let canonical = created.path.clone();
@@ -1929,7 +1958,7 @@ pub(crate) async fn new_worktree(
     let prompt_body = prompt_body.filter(|b| !b.trim().is_empty());
     if let Some(agent) = interactive_agent {
         launch_in_terminal(shared, &canonical, setup_command, prompt_body, &agent).await;
-        return;
+        return Some(canonical);
     }
     if let Err(e) = shared.pty.create(&canonical, Vec::new()) {
         shared.error(Some(canonical.clone()), format!("terminal: {e}"));
@@ -1942,17 +1971,18 @@ pub(crate) async fn new_worktree(
     //    On failure/timeout: surface an error but STILL proceed.
     // 2. Then, if a prompt was supplied, drive the agent on it; otherwise set
     //    the worktree back to Idle.
+    if setup_command.is_some() || prompt_body.is_some() {
+        let summary = setup_command
+            .as_deref()
+            .map(|c| format!("running setup: {}", truncate_command(c)));
+        shared
+            .set_status(&canonical, WorktreeStatus::Running, summary, None)
+            .await;
+    }
     let task_shared = Arc::clone(shared);
+    let started = canonical.clone();
     tokio::spawn(async move {
         if let Some(command) = setup_command {
-            task_shared
-                .set_status(
-                    &canonical,
-                    WorktreeStatus::Running,
-                    Some(format!("running setup: {}", truncate_command(&command))),
-                    None,
-                )
-                .await;
             tracing::info!(
                 worktree = %canonical.display(),
                 "daemon: running worktree setup ({}s timeout)",
@@ -1982,6 +2012,7 @@ pub(crate) async fn new_worktree(
             }
         }
     });
+    Some(started)
 }
 
 /// `AddProject` — validate + register the git repo at `path`, build a
@@ -5096,6 +5127,8 @@ mod tests {
             &f.shared,
             ClientMsg::RunAutomation {
                 name: "scout".to_string(),
+                input: None,
+                key: None,
             },
         )
         .await;
@@ -5119,6 +5152,8 @@ mod tests {
             &f.shared,
             ClientMsg::RunAutomation {
                 name: "nope".to_string(),
+                input: None,
+                key: None,
             },
         )
         .await;
@@ -5139,6 +5174,8 @@ mod tests {
             &f.shared,
             ClientMsg::RunAutomation {
                 name: "scout".to_string(),
+                input: None,
+                key: None,
             },
         )
         .await;
@@ -5241,10 +5278,280 @@ mod tests {
         );
     }
 
+    struct Recorder(std::sync::Mutex<Vec<(bool, String)>>, Duration);
+
+    impl Recorder {
+        fn done(&self, path: &Path) -> crate::agent::SessionHandle {
+            crate::agent::SessionHandle {
+                worktree_path: path.to_path_buf(),
+                child: None,
+                sim: Some(crate::agent::session::SimPlan {
+                    delay: self.1,
+                    final_status: AgentStatus::Done,
+                    summary: None,
+                }),
+            }
+        }
+
+        fn calls(&self) -> Vec<(bool, String)> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentBackend for Recorder {
+        async fn start(&self, path: &Path, prompt: &str) -> Result<crate::agent::SessionHandle> {
+            self.0.lock().unwrap().push((false, prompt.to_string()));
+            Ok(self.done(path))
+        }
+
+        async fn continue_session(
+            &self,
+            path: &Path,
+            _session_id: Option<&str>,
+            prompt: &str,
+        ) -> Result<crate::agent::SessionHandle> {
+            self.0.lock().unwrap().push((true, prompt.to_string()));
+            Ok(self.done(path))
+        }
+    }
+
+    async fn triggered_fixture(turn: Duration) -> (SchedulerFixture, Arc<Recorder>) {
+        let f = scheduler_fixture("proj", Some("true")).await;
+        *f.shared.automations.write().unwrap() =
+            scheduler::config::compile(&[scheduler::config::AutomationRule {
+                name: "scout".to_string(),
+                project: "proj".to_string(),
+                prompt: "scout".to_string(),
+                when: Some("true".to_string()),
+                ..Default::default()
+            }]);
+        let recorder = Arc::new(Recorder(Default::default(), turn));
+        f.shared.projects.lock().await[0].backend = recorder.clone();
+        (f, recorder)
+    }
+
+    async fn settle(shared: &Arc<Shared>, recorder: &Recorder, calls: usize) {
+        for _ in 0..500 {
+            let running = shared
+                .registry
+                .lock()
+                .await
+                .worktrees
+                .values()
+                .any(|v| v.status == WorktreeStatus::Running);
+            if recorder.calls().len() == calls && !running {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("expected {calls} agent calls, got {:?}", recorder.calls());
+    }
+
+    fn keyed(input: &str, key: &str) -> scheduler::trigger::Trigger {
+        scheduler::trigger::Trigger {
+            input: Some(input.to_string()),
+            key: Some(key.to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn trigger_only_automation_never_fires_on_schedule() {
+        let (f, _) = triggered_fixture(Duration::from_millis(5)).await;
+        for h in 0..24 {
+            scheduler::tick(&f.shared, local_at(h, 0)).await;
+        }
+        assert_eq!(scheduled_worktrees(&f.shared).await, 0);
+        let view = &scheduler::list(&f.shared, local_at(9, 0))[0];
+        assert!(view.on_trigger);
+        assert_eq!(view.next_run, None);
+    }
+
+    #[tokio::test]
+    async fn run_automation_over_ipc_passes_the_input_and_refuses_an_oversize_one() {
+        let (f, recorder) = triggered_fixture(Duration::from_millis(5)).await;
+        let run = |input: String| ClientMsg::RunAutomation {
+            name: "scout".to_string(),
+            input: Some(input),
+            key: Some("t1".to_string()),
+        };
+        let reply = ask_automations(&f.shared, run("hello </trigger-input> there".into())).await;
+        assert_eq!(
+            reply,
+            SupervisorMsg::AutomationRun {
+                name: "scout".to_string(),
+                outcome: AutomationOutcome::Started,
+            }
+        );
+        settle(&f.shared, &recorder, 1).await;
+        let (resumed, prompt) = &recorder.calls()[0];
+        assert!(!resumed);
+        assert!(
+            prompt.starts_with("look around\n\n<trigger-input>\n"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("hello <\\/trigger-input> there\n</trigger-input>\n"));
+
+        let big = "a".repeat(scheduler::trigger::MAX_INPUT + 1);
+        let SupervisorMsg::AutomationRun { outcome, .. } =
+            ask_automations(&f.shared, run(big)).await
+        else {
+            panic!("expected AutomationRun");
+        };
+        assert_eq!(
+            outcome,
+            AutomationOutcome::Error("the input is over 64 KiB".to_string())
+        );
+        assert_eq!(scheduled_worktrees(&f.shared).await, 1);
+    }
+
+    async fn set_status_of(shared: &Arc<Shared>, path: &Path, status: WorktreeStatus) {
+        shared
+            .registry
+            .lock()
+            .await
+            .worktrees
+            .get_mut(path)
+            .unwrap()
+            .status = status;
+    }
+
+    #[tokio::test]
+    async fn a_key_routes_follow_ups_to_its_worktree_until_busy_removed_or_idle_too_long() {
+        let (f, recorder) = triggered_fixture(Duration::from_millis(5)).await;
+        let keys = scheduler::trigger::keys_path(&f.state_path);
+        let run = |input: &'static str, key: &'static str, h: u32| {
+            let shared = Arc::clone(&f.shared);
+            async move { scheduler::run_now(&shared, "scout", &keyed(input, key), local_at(h, 0)).await }
+        };
+        let last = |key| scheduler::trigger::lookup(&keys, "scout", key).unwrap();
+
+        assert_eq!(run("input-one", "t1", 9).await, AutomationOutcome::Started);
+        settle(&f.shared, &recorder, 1).await;
+        let first = last("t1");
+        assert_eq!(first.at, local_at(9, 0).fixed_offset());
+        assert!(!std::fs::read_to_string(&keys)
+            .unwrap()
+            .contains("input-one"));
+
+        assert_eq!(run("two", "t1", 10).await, AutomationOutcome::Started);
+        settle(&f.shared, &recorder, 2).await;
+        assert_eq!(scheduled_worktrees(&f.shared).await, 1, "same worktree");
+        let (resumed, prompt) = &recorder.calls()[1];
+        assert!(resumed, "a follow-up continues the session");
+        assert!(
+            prompt.starts_with("<trigger-input>\n")
+                && prompt.ends_with("\ntwo\n</trigger-input>\n"),
+            "a follow-up carries only the input: {prompt}"
+        );
+        assert!(!prompt.contains("look around"), "{prompt}");
+        assert_eq!(last("t1").worktree, first.worktree);
+        assert_eq!(
+            last("t1").at,
+            local_at(10, 0).fixed_offset(),
+            "the window slides"
+        );
+
+        set_status_of(&f.shared, &first.worktree, WorktreeStatus::Running).await;
+        assert_eq!(run("three", "t1", 11).await, AutomationOutcome::Busy);
+        assert_eq!(recorder.calls().len(), 2, "nothing starts while busy");
+        assert_eq!(
+            scheduler::state::load(&f.state_path)["scout"].last_outcome,
+            "manual run: busy: the key's worktree is running a turn or waiting for you"
+        );
+        assert_eq!(
+            last("t1").at,
+            local_at(10, 0).fixed_offset(),
+            "busy keeps the time"
+        );
+        set_status_of(&f.shared, &first.worktree, WorktreeStatus::Idle).await;
+
+        assert_eq!(run("four", "t1", 13).await, AutomationOutcome::Started);
+        settle(&f.shared, &recorder, 3).await;
+        assert!(
+            recorder.calls()[2].0,
+            "4h after the start, 3h after the last run"
+        );
+        assert_eq!(scheduled_worktrees(&f.shared).await, 1);
+
+        assert_eq!(run("five", "t1", 17).await, AutomationOutcome::Started);
+        settle(&f.shared, &recorder, 4).await;
+        assert_eq!(
+            scheduled_worktrees(&f.shared).await,
+            2,
+            "4h without a run starts fresh"
+        );
+        let second = last("t1");
+        assert_ne!(second.worktree, first.worktree);
+
+        assert_eq!(run("six", "t2", 17).await, AutomationOutcome::Started);
+        settle(&f.shared, &recorder, 5).await;
+        assert_eq!(
+            scheduled_worktrees(&f.shared).await,
+            3,
+            "another key, another worktree"
+        );
+
+        set_status_of(&f.shared, &second.worktree, WorktreeStatus::Deleting).await;
+        assert_eq!(run("seven", "t1", 18).await, AutomationOutcome::Started);
+        settle(&f.shared, &recorder, 6).await;
+        assert!(!recorder.calls()[5].0, "a deleting worktree is not reused");
+        assert_eq!(scheduled_worktrees(&f.shared).await, 4);
+    }
+
+    #[tokio::test]
+    async fn a_run_right_after_a_new_keyed_worktree_is_busy() {
+        let (f, recorder) = triggered_fixture(Duration::from_millis(300)).await;
+        f.shared.automations.write().unwrap()[0].when = None;
+        let first = scheduler::run_now(&f.shared, "scout", &keyed("a", "t1"), local_at(9, 0)).await;
+        let second =
+            scheduler::run_now(&f.shared, "scout", &keyed("b", "t1"), local_at(9, 0)).await;
+        assert_eq!(
+            (first, second),
+            (AutomationOutcome::Started, AutomationOutcome::Busy)
+        );
+        settle(&f.shared, &recorder, 1).await;
+        assert!(!recorder.calls()[0].0);
+    }
+
+    #[tokio::test]
+    async fn a_run_right_after_a_follow_up_is_busy() {
+        let (f, recorder) = triggered_fixture(Duration::from_millis(300)).await;
+        f.shared.automations.write().unwrap()[0].when = None;
+        let run = |input: &'static str| {
+            let shared = Arc::clone(&f.shared);
+            async move {
+                scheduler::run_now(&shared, "scout", &keyed(input, "t1"), local_at(9, 0)).await
+            }
+        };
+        assert_eq!(run("a").await, AutomationOutcome::Started);
+        settle(&f.shared, &recorder, 1).await;
+        assert_eq!(
+            (run("b").await, run("c").await),
+            (AutomationOutcome::Started, AutomationOutcome::Busy)
+        );
+        settle(&f.shared, &recorder, 2).await;
+        assert!(recorder.calls()[1].0);
+    }
+
+    #[tokio::test]
+    async fn a_failing_when_stops_a_follow_up_too() {
+        let (f, recorder) = triggered_fixture(Duration::from_millis(5)).await;
+        let trigger = keyed("one", "t1");
+        let started = scheduler::run_now(&f.shared, "scout", &trigger, local_at(9, 0)).await;
+        assert_eq!(started, AutomationOutcome::Started);
+        settle(&f.shared, &recorder, 1).await;
+        f.shared.automations.write().unwrap()[0].when = Some("false".to_string());
+        let gated = scheduler::run_now(&f.shared, "scout", &trigger, local_at(9, 5)).await;
+        assert!(matches!(gated, AutomationOutcome::ConditionNotMet(_)));
+        assert_eq!(recorder.calls().len(), 1);
+    }
+
     #[tokio::test]
     async fn manual_run_keeps_the_next_scheduled_slot() {
         let f = scheduler_fixture("proj", None).await;
-        let outcome = scheduler::run_now(&f.shared, "scout", local_at(9, 2)).await;
+        let outcome =
+            scheduler::run_now(&f.shared, "scout", &Default::default(), local_at(9, 2)).await;
         assert_eq!(outcome, AutomationOutcome::Started);
         let root = primary_root(&f.shared).await;
         let names: Vec<String> = state::load(&root)
@@ -5419,7 +5726,7 @@ mod tests {
     async fn project_order_is_root_then_manual_then_automation() {
         let f = scheduler_fixture("proj", None).await;
         let root = primary_root(&f.shared).await;
-        scheduler::run_now(&f.shared, "scout", local_at(9, 2)).await;
+        scheduler::run_now(&f.shared, "scout", &Default::default(), local_at(9, 2)).await;
         handle_client_msg(
             &f.shared,
             ClientMsg::NewWorktree {
@@ -5430,7 +5737,7 @@ mod tests {
             },
         )
         .await;
-        scheduler::run_now(&f.shared, "scout", local_at(9, 3)).await;
+        scheduler::run_now(&f.shared, "scout", &Default::default(), local_at(9, 3)).await;
         f.shared.rebuild_registry().await;
 
         let reg = f.shared.registry.lock().await;

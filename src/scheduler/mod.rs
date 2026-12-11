@@ -5,6 +5,7 @@ pub mod cleanup;
 pub mod config;
 mod slot;
 pub mod state;
+pub mod trigger;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
@@ -16,6 +17,7 @@ use crate::daemon::{self, Shared};
 use crate::ipc::{AutomationOutcome, AutomationView};
 use crate::prompts::store::PromptStore;
 use config::Automation;
+use trigger::{Route, Trigger};
 
 const TICK: Duration = Duration::from_secs(30);
 const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
@@ -124,7 +126,15 @@ pub async fn tick(shared: &Arc<Shared>, now: DateTime<Local>) {
         let last_fired = state.get(&a.name).and_then(|e| e.last_fired);
         if let Some(slot) = slot::due(a, &now, last_fired) {
             let slot = Some(slot.fixed_offset());
-            fire(shared, a, state_path, slot, now.fixed_offset()).await;
+            fire(
+                shared,
+                a,
+                state_path,
+                slot,
+                now.fixed_offset(),
+                &Trigger::default(),
+            )
+            .await;
         }
     }
 }
@@ -149,6 +159,7 @@ pub fn list(shared: &Shared, now: DateTime<Local>) -> Vec<AutomationView> {
                 name: a.name.clone(),
                 project: a.project.clone(),
                 enabled: a.enabled,
+                on_trigger: a.on_trigger(),
                 next_run: next_run.map(|t| t.fixed_offset()),
                 last_fired,
                 last_outcome: entry.map(|e| e.last_outcome.clone()),
@@ -160,7 +171,15 @@ pub fn list(shared: &Shared, now: DateTime<Local>) -> Vec<AutomationView> {
 
 /// Fire the automation `name` now, ignoring its schedule (and `enabled`) but
 /// still running its `when`.
-pub async fn run_now(shared: &Arc<Shared>, name: &str, now: DateTime<Local>) -> AutomationOutcome {
+pub async fn run_now(
+    shared: &Arc<Shared>,
+    name: &str,
+    trigger: &Trigger,
+    now: DateTime<Local>,
+) -> AutomationOutcome {
+    if let Err(why) = trigger.check() {
+        return AutomationOutcome::Error(why);
+    }
     let rules = rules(shared);
     let Some(a) = rules.iter().find(|a| a.name == name) else {
         return AutomationOutcome::Error("unknown automation".to_string());
@@ -168,8 +187,10 @@ pub async fn run_now(shared: &Arc<Shared>, name: &str, now: DateTime<Local>) -> 
     let Some(state_path) = shared.automations_state.as_deref() else {
         return AutomationOutcome::Error("cannot resolve a state dir (HOME unset)".to_string());
     };
-    fire(shared, a, state_path, None, now.fixed_offset()).await
+    fire(shared, a, state_path, None, now.fixed_offset(), trigger).await
 }
+
+static KEYED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Start `a`'s worktree.  `slot` is the scheduled slot being taken; `None`
 /// is a manual run, which records its outcome but keeps `last_fired`, so it
@@ -180,6 +201,7 @@ async fn fire(
     state_path: &Path,
     slot: Option<DateTime<FixedOffset>>,
     now: DateTime<FixedOffset>,
+    trigger: &Trigger,
 ) -> AutomationOutcome {
     let save = |outcome: &AutomationOutcome| {
         let text = match slot {
@@ -214,18 +236,54 @@ async fn fire(
         }
     }
 
+    let keyed = trigger
+        .key
+        .as_deref()
+        .map(|key| (trigger::keys_path(state_path), key));
+    let _serialised = match keyed {
+        Some(_) => Some(KEYED.lock().await),
+        None => None,
+    };
+    let mut follow_up = None;
+    if let Some((path, key)) = &keyed {
+        let entry = trigger::lookup(path, &a.name, key);
+        let target = match &entry {
+            Some(e) => daemon::follow_up_target(shared, &e.worktree).await,
+            None => trigger::Target::Gone,
+        };
+        match trigger::route(entry, target, now, a.key_for) {
+            Route::Busy => {
+                let outcome = AutomationOutcome::Busy;
+                if let Err(e) = save(&outcome) {
+                    tracing::warn!("automations: cannot save state for `{}`: {e:#}", a.name);
+                }
+                return outcome;
+            }
+            Route::FollowUp(worktree) => follow_up = Some(worktree),
+            Route::New => {}
+        }
+    }
+
     // Recorded before the worktree starts: a crash mid-start must not re-fire the slot.
     if let Err(e) = save(&AutomationOutcome::Started) {
         let why = format!("not started, cannot save state: {e:#}");
         shared.error(None, format!("automation `{}`: {why}", a.name));
         return AutomationOutcome::Error(why);
     }
+    if let (Some(worktree), Some((path, key))) = (follow_up, &keyed) {
+        tracing::info!(automation = %a.name, "automations: follow-up in its keyed worktree");
+        remember(path, a, key, &worktree, now);
+        let prompt = trigger::follow_up(&body, trigger.input.as_deref());
+        daemon::send_follow_up(shared, worktree, prompt).await;
+        return AutomationOutcome::Started;
+    }
+    let prompt = trigger::prompt(&body, trigger.input.as_deref());
     tracing::info!(automation = %a.name, ?slot, "automations: starting worktree");
-    daemon::new_worktree(
+    let started = daemon::new_worktree(
         shared,
         a.project.clone(),
         Some(a.prompt.clone()),
-        Some(body),
+        Some(prompt),
         Some(a.name.clone()),
         Some(format!(
             "{} {}",
@@ -235,7 +293,16 @@ async fn fire(
         None,
     )
     .await;
+    if let (Some((path, key)), Some(worktree)) = (&keyed, started) {
+        remember(path, a, key, &worktree, now);
+    }
     AutomationOutcome::Started
+}
+
+fn remember(path: &Path, a: &Automation, key: &str, worktree: &Path, now: DateTime<FixedOffset>) {
+    if let Err(e) = trigger::remember(path, &a.name, key, worktree, now, a.key_for) {
+        tracing::warn!("automations: cannot save the key of `{}`: {e}", a.name);
+    }
 }
 
 /// The project root and prompt body for `a`.
